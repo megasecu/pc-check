@@ -1,21 +1,22 @@
-"""정적 사이트 내보내기: 화면, 데이터(JSON), 점검 도구 ZIP, exe 갱신용 DB.
+"""정적 사이트 내보내기: 화면, 데이터(JSON), 점검 스크립트 ZIP.
 
 결과물 site/ 폴더를 그대로 정적 호스팅(GitHub Pages 등)에 올리면 된다.
 """
 import datetime as dt
 import functools
-import gzip
-import hashlib
 import json
+import re
 import shutil
+from functools import cmp_to_key
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import db, match, package
+from .report import kinds
 
 SITE = db.ROOT / "site"
 STATIC = Path(__file__).parent / "static"
-MIN_CVE, MIN_KEV = 10_000, 1_000  # 정상 수집이면 이보다 훨씬 많다
+MIN_CVE, MIN_KEV = 10_000, 200  # 정상 수집이면 이보다 훨씬 많다
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
 
 # 빠른 확인에서 고를 수 있는 프로그램: (화면 이름, match.ALIASES 가 알아보는 설치 이름)
@@ -24,6 +25,25 @@ PROGRAMS = [(n, n) for n in ("Google Chrome", "Microsoft Edge", "Mozilla Firefox
                              "FileZilla", "Wireshark", "LibreOffice")] + [
     ("Adobe Acrobat Reader", "Adobe Acrobat Reader"), ("Python", "Python 3.0.0 (64-bit)"), ("카카오톡", "카카오톡"),
     ("반디집", "반디집"), ("알집", "ALZip"), ("곰플레이어", "곰플레이어"), ("한컴오피스", "한컴오피스")]
+
+
+# 한글로 검색해도 찾도록 붙이는 이름
+KOREAN = {"Google Chrome": "크롬", "Microsoft Edge": "엣지", "Mozilla Firefox": "파이어폭스", "TeamViewer": "팀뷰어", "Python": "파이썬",
+          "Zoom": "줌", "Adobe Acrobat Reader": "어도비 아크로뱃 PDF", "Wireshark": "와이어샤크", "WinRAR": "윈라", "Discord": "디스코드",
+          "Notepad++": "노트패드", "7-Zip": "7집 세븐집", "LibreOffice": "리브레오피스", "FileZilla": "파일질라"}
+
+
+# 제품 이름의 한글 표기
+PRODUCTS_KO = [(label, re.compile(rx, re.I)) for label, rx in (
+    ("크롬", r"chrome"), ("엣지", r"\bedge(_chromium)?\b"), ("파이어폭스", r"firefox"), ("윈도우", r"windows"),
+    ("마이크로소프트", r"microsoft"), ("오피스", r"\boffice\b"), ("엑셀", r"\bexcel\b"), ("워드", r"microsoft word\b|\bword 20"),
+    ("아웃룩", r"outlook"), ("익스체인지", r"exchange"), ("닷넷", r"\.net\b|dotnet"), ("구글", r"google"), ("애플", r"\bapple\b"),
+    ("어도비", r"adobe"), ("아크로뱃", r"acrobat"), ("자바", r"\bjava\b|\bjre\b|\bjdk\b"), ("오라클", r"oracle"), ("파이썬", r"python"),
+    ("노드", r"node\.?js"), ("팀뷰어", r"teamviewer"), ("줌", r"\bzoom\b"), ("디스코드", r"discord"), ("와이어샤크", r"wireshark"),
+    ("윈라", r"winrar"), ("알집", r"alzip"), ("반디집", r"bandizip"), ("카카오톡", r"kakaotalk"), ("곰플레이어", r"gom ?player"),
+    ("한컴 한글", r"hancom|hangul"), ("세븐집 7집", r"7-zip"), ("노트패드", r"notepad"), ("리브레오피스", r"libreoffice"),
+    ("파일질라", r"filezilla"), ("푸티", r"putty"), ("엔비디아", r"nvidia"), ("인텔", r"\bintel\b"), ("브이엠웨어", r"vmware"), ("시스코", r"cisco"),
+)]
 
 
 def _rows(con, sql, args=()):
@@ -35,29 +55,34 @@ def _write(path, obj):
     path.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
-def _sha256(path):
-    with open(path, "rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
-
-
-def _programs(con, out):
+def _programs(con, out, today):
+    """프로그램별 판정 자료(check/N.json)와 메인 화면에 쓰는 요약(programs.json)."""
+    since = lambda days: (today - dt.timedelta(days=days)).isoformat()
     index = []
     for i, (label, installed) in enumerate(PROGRAMS):
         prog = {"name": installed, "version": "", "publisher": ""}
-        cves = {}
+        cves, dates = {}, {}
         for vendor, product, _ in match.candidates(con, prog):
-            sql = """SELECT a.*, c.cvss, c.severity, c.description, EXISTS(SELECT 1 FROM kev k WHERE k.cve_id=a.cve_id) kev
+            sql = """SELECT a.*, c.cvss, c.severity, c.description, c.published, EXISTS(SELECT 1 FROM kev k WHERE k.cve_id=a.cve_id) kev
                      FROM affected a JOIN cve c ON c.id=a.cve_id WHERE a.product=? AND a.vendor=?"""
             for r in con.execute(sql, (product, vendor)):
                 if r["target_sw"] in match.SKIP_TARGETS or match.other_platform(r["description"]):
                     continue
                 entry = cves.setdefault(r["cve_id"], [r["cve_id"], r["cvss"], r["severity"], r["kev"], []])
+                dates[r["cve_id"]] = (r["published"] or "")[:10]
                 entry[4].append([r["version"], r["start_inc"], r["start_exc"], r["end_inc"], r["end_exc"]])
         if not cves:
             continue
         download = next((u for rx, u in match.VENDOR_PAGES if rx.search(installed)), "")
         _write(out / "check" / f"{i}.json", {"name": label, "download": download, "cves": list(cves.values())})
-        index.append({"name": label, "file": f"check/{i}.json"})
+        year = [c for c in cves.values() if dates[c[0]] >= since(365)]
+        recent = [c for c in year if dates[c[0]] >= since(30)]
+        # 파이썬은 계열마다 해결 버전이 달라 하나로 말할 수 없다
+        fixes = [] if label == "Python" else [row[4] for c in year for row in c[4] if row[4]]
+        index.append({"name": label, "file": f"check/{i}.json", "alias": KOREAN.get(label, ""), "url": download,
+                      "fixed": max(fixes, key=cmp_to_key(match.vcmp), default=""), "new": len(recent),
+                      "max": max((c[1] or 0 for c in recent), default=0), "year": len(year), "kev": sum(c[3] for c in year)})
+    index.sort(key=lambda p: (-p["new"], -p["year"], p["name"]))
     _write(out / "programs.json", index)
 
 
@@ -84,11 +109,33 @@ def _cves(con, out):
         rows = affected.get(cid, [])
         names = " ".join(sorted({f"{r[0]} {r[1]}" for r in rows}))[:200]
         severity = (c["severity"] or "").upper()
-        search.append([cid, (c["published"] or "")[:10], c["cvss"], severity, int(cid in kev), c["description"][:140], names])
+        types = kinds(c["description"])
+        # 한글 검색어: 제품의 한글 표기와 국내 권고 제목
+        korean = [label for label, rx in PRODUCTS_KO if rx.search(f"{names} {c['description']}".replace("_", " "))]
+        korean += sorted({a["title"] for a in kr.get(cid, [])})[:3]
+        search.append([cid, (c["published"] or "")[:10], c["cvss"], severity, int(cid in kev), c["description"][:140], names,
+                       int(cid in kr), ", ".join(types), " ".join(korean)])
         buckets.setdefault(f"{year}-{int(number) // 1000}", {})[cid] = {
-            "cvss": c["cvss"], "severity": severity, "vector": c["vector"], "description": c["description"][:600] + ("…" if len(c["description"]) > 600 else ""),
+            "cvss": c["cvss"], "severity": severity, "types": types, "vector": c["vector"], "description": c["description"][:600] + ("…" if len(c["description"]) > 600 else ""),
             "kev": kev.get(cid), "affected": rows[:60], "kr": kr.get(cid, []),
             "kr_products": products.get(cid, [])[:60], "intl": intl.get(cid, [])[:10]}
+    # 실제 악용 목록에는 올랐지만 NVD 정보가 아직 없는 CVE 도 검색되게 한다
+    seen = {row[0] for row in search}
+    for k in con.execute("""SELECT k.cve_id, k.name, k.date_added, d.vendor, d.product FROM kev k
+                            LEFT JOIN kev_detail d ON d.cve_id=k.cve_id ORDER BY k.date_added DESC"""):
+        cid = k["cve_id"]
+        if cid in seen:
+            continue
+        _, year, number = cid.split("-")
+        names = f"{k['vendor'] or ''} {k['product'] or ''}".strip()
+        types = kinds(k["name"])
+        korean = [label for label, rx in PRODUCTS_KO if rx.search(f"{names} {k['name']}")]
+        search.insert(0, [cid, k["date_added"], None, "", 1, k["name"][:140], names, int(cid in kr), ", ".join(types), " ".join(korean)])
+        buckets.setdefault(f"{year}-{int(number) // 1000}", {})[cid] = {
+            "cvss": None, "severity": "", "types": types, "vector": "", "description": k["name"], "kev": kev.get(cid),
+            "affected": [[k["vendor"], k["product"]]] if k["vendor"] else [], "kr": kr.get(cid, []),
+            "kr_products": products.get(cid, [])[:60], "intl": intl.get(cid, [])[:10]}
+    search.sort(key=lambda row: row[1], reverse=True)
     _write(out / "search.json", search)
     for name, items in buckets.items():
         _write(out / "cve" / f"{name}.json", items)
@@ -98,10 +145,13 @@ def _cves(con, out):
 def _summary(con, out, known):
     sev = dict(con.execute("SELECT upper(severity), COUNT(*) FROM cve GROUP BY upper(severity)").fetchall())
     first = (dt.date.today().replace(day=1) - dt.timedelta(days=334)).replace(day=1).isoformat()
-    kr = _rows(con, "SELECT 'KISA' source, title, date, url FROM advisory ORDER BY date DESC, ntt_id DESC")
-    intl = _rows(con, "SELECT source, title, date, url FROM intl ORDER BY date DESC LIMIT 2000")
+    kr = _rows(con, "SELECT source, title, date, url FROM advisory ORDER BY date DESC, ntt_id DESC")
+    intl = _rows(con, "SELECT source, title, date, url FROM intl ORDER BY date DESC")
     action = _rows(con, """SELECT k.cve_id, k.name title, k.date_added date, d.action FROM kev k
-                           LEFT JOIN kev_detail d ON d.cve_id=k.cve_id ORDER BY k.date_added DESC""")
+                           LEFT JOIN kev_detail d ON d.cve_id=k.cve_id ORDER BY k.date_added DESC, k.cve_id""")
+    names = {r["cve_id"]: f"{r['vendor']} {r['product']}" for r in con.execute("SELECT cve_id, vendor, product FROM kev_detail")}
+    for item in action:
+        item["name"] = names.get(item["cve_id"], item["title"])
     recent = _rows(con, """SELECT k.cve_id, k.date_added, k.name, c.cvss, c.severity FROM kev k
                            LEFT JOIN cve c ON c.id=k.cve_id ORDER BY k.date_added DESC, k.cve_id DESC LIMIT 8""")
     stats = db.stats(con)
@@ -117,6 +167,13 @@ def _summary(con, out, known):
     _write(out / "action.json", action)
 
 
+def settings_checks():
+    """'내 PC 점검' 화면에 보여줄 설정 항목. 점검 스크립트(security.ps1)에서 그대로 읽는다."""
+    text = (Path(__file__).parent / "ps" / "security.ps1").read_text(encoding="utf-8-sig")
+    return [dict(zip(("group", "name", "level", "recommend"), m))
+            for m in re.findall(r"New-Check '([^']*)' '([^']*)' '([^']*)' '([^']*)'", text)]
+
+
 def export(slim_path, site=None):
     """선별 DB(slim_path)로 site 폴더를 만든다."""
     site = Path(site or SITE)
@@ -130,17 +187,9 @@ def export(slim_path, site=None):
     con = db.connect(slim_path)
     known = _cves(con, data)
     _summary(con, data, known)
-    _programs(con, data)
-    version = db.get_meta(con, "updated", "")
+    today = dt.date.fromisoformat((db.get_meta(con, "updated", "") or dt.date.today().isoformat())[:10])
+    _programs(con, data, today)
     con.close()
-
-    # exe 갱신용 DB
-    (site / "db").mkdir()
-    packed = site / "db" / "vuln.db.gz"
-    with open(slim_path, "rb") as src, gzip.open(packed, "wb", compresslevel=9) as dst:
-        shutil.copyfileobj(src, dst)
-    _write(site / "db" / "manifest.json", {"schema": 1, "version": version, "size": packed.stat().st_size,
-                                           "sha256": _sha256(packed), "db_sha256": _sha256(slim_path)})
 
     info = {"ready": False}
     if package.ZIP.exists() and package.INFO.exists():
@@ -148,6 +197,7 @@ def export(slim_path, site=None):
         shutil.copy(package.ZIP, site / "downloads" / package.ZIP.name)
         info = {"ready": True, **json.loads(package.INFO.read_text(encoding="utf-8"))}
     _write(data / "package.json", info)
+    _write(data / "checks.json", settings_checks())
     return site
 
 
@@ -163,9 +213,9 @@ def publishable(slim_path):
     return ""
 
 
-def build(url=""):
-    """패키지와 사이트를 함께 만든다. url 은 사이트를 올릴 https 주소(exe 가 DB를 받아 갈 곳)."""
-    if code := package.build(url):
+def build():
+    """패키지와 사이트를 함께 만든다."""
+    if code := package.build():
         return code
     staging = package.DIST / "site-db" / "vuln.db"
     package.slim_db(db.DEFAULT_DB, staging)

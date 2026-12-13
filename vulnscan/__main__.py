@@ -1,7 +1,7 @@
 import argparse
 import sys
 
-from . import collect, db, gui, match
+from . import check, collect, db
 
 
 def parse_years(text):
@@ -20,29 +20,24 @@ def main():
     up.add_argument("--kisa-pages", type=int, default=30, help="보호나라 보안공지 쪽 수 (쪽당 10건)")
     sub.add_parser("scan", help="이 PC를 점검하고 리포트 만들기")
     sub.add_parser("stats", help="DB 현황")
-    sub.add_parser("gui", help="점검 창 열기 (기본)")
     web = sub.add_parser("web", help="만든 사이트를 이 PC에서 미리 보기")
     web.add_argument("--port", type=int, default=8765)
-    for name, text in (("package", "배포용 ZIP(exe + DB) 만들기"), ("site", "정적 웹사이트 만들기 (ZIP 포함)")):
-        sub.add_parser(name, help=text).add_argument("--url", default="", help="사이트를 올릴 https 주소 (exe 자동 갱신)")
+    sub.add_parser("export", help="단말 기준 정리본(SQLite, CSV) 만들기")
+    for name, text in (("package", "배포용 ZIP(점검 스크립트 + DB) 만들기"), ("site", "정적 웹사이트 만들기 (ZIP 포함)")):
+        sub.add_parser(name, help=text)
     args = ap.parse_args()
 
-    if args.cmd in (None, "gui"):
-        return gui.main()
+    if args.cmd in (None, "scan"):
+        return check.main([])
+    if args.cmd == "export":
+        from . import dataset
+        return dataset.build()
     if args.cmd in ("web", "site"):
         from . import site
-        return site.serve(args.port) if args.cmd == "web" else site.build(args.url)
+        return site.serve(args.port) if args.cmd == "web" else site.build()
     if args.cmd == "package":
         from . import package
-        return package.build(args.url)
-    if args.cmd == "scan":
-        try:
-            path, result = gui.run_check(print)
-        except RuntimeError as e:
-            print(e)
-            return 1
-        print(f"위험 점수 {result['score']}/100 ({match.level(result['score'])})\n대시보드: {path.name} (reports 폴더)")
-        return 0
+        return package.build()
     con = db.connect()
     if args.cmd == "update":
         return 1 if collect.update_all(con, args.years, args.kisa_pages) else 0

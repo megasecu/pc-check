@@ -8,25 +8,39 @@ import json
 import re
 import shutil
 import time
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 
-from . import db, updater
+from . import db
 
 UA = "vuln-checker/0.1"
 NVD = "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-{}"
 KEV = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 BOHO = "https://www.boho.or.kr/kr/bbs/{}.do?menuNo=205020&bbsId=B0000133"
+BOHO_VUL = "https://www.boho.or.kr/kr/bbs/{}.do?menuNo=205023&bbsId=B0000302"  # 취약점 정보 (국산 제품 포함)
+VUL_SOURCE = "KISA 취약점 정보"
+VUL_ROW = re.compile(r'nttId=(\d+)">\s*(.*?)\s*</a>.*?data-label="심각도 :">\s*<span[^>]*>\s*(\w*)\s*</span>'
+                     r'.*?data-label="CVSS :">\s*([\d.]*)\s*</td>.*?data-label="게시일 :">\s*([\d-]+)', re.S)
 MAX_TEXT = 100 * 1024 * 1024  # 권고·목록 응답 크기 상한
 CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}")
+
+
+class SafeRedirects(urllib.request.HTTPRedirectHandler):
+    """https 요청이 http 로 바뀌는 이동은 따라가지 않는다."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.full_url.startswith("https:") and urllib.parse.urlsplit(newurl).scheme != "https":
+            raise ValueError("안전하지 않은 주소로 이동하려고 합니다.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _open(url, tries=3):
     for i in range(tries):
         try:
-            opener = urllib.request.build_opener(updater.SafeRedirects)
+            opener = urllib.request.build_opener(SafeRedirects)
             return opener.open(urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"}), timeout=120)
         except OSError:
             if i == tries - 1:
@@ -318,6 +332,49 @@ def update_kisa(con, pages=30, log=print, delay=0.3):
         log(f"  KISA 보안공지 {page}/{pages}쪽 (신규 {new}건)")
 
 
+def _body(page_html):
+    """게시글 본문 HTML. 못 찾으면 None."""
+    start = page_html.find('class="content_html"')
+    if start < 0:
+        return None
+    start = page_html.index(">", start) + 1
+    ends = [i for i in (page_html.find('<div class="content">', start), page_html.find("<script", start)) if i > 0]
+    return page_html[start:min(ends)] if ends else page_html[start:]
+
+
+def update_kisa_vul(con, pages=30, log=print, delay=0.3):
+    """보호나라 '취약점 정보' 게시판. CVE 마다 심각도·CVSS 와 영향받는 제품 표가 있다."""
+    new = 0
+    for page in range(1, pages + 1):
+        rows = VUL_ROW.findall(_text(BOHO_VUL.format("list") + f"&pageIndex={page}"))
+        if not rows:
+            break
+        for nid, title, severity, cvss, date in rows:
+            if con.execute("SELECT 1 FROM advisory WHERE source=? AND ntt_id=?", (VUL_SOURCE, nid)).fetchone():
+                continue
+            url = BOHO_VUL.format("view") + f"&nttId={nid}"
+            body = _body(_text(url))
+            if body is None:
+                log(f"  {VUL_SOURCE} {nid}: 본문을 찾지 못해 건너뜀")
+                continue
+            text, products = parse_advisory(body)
+            title = html.unescape(title).strip()
+            cves = sorted(set(CVE_RE.findall(title)))
+            with con:
+                con.execute("INSERT INTO advisory VALUES (?,?,?,?,?,?)", (VUL_SOURCE, nid, title, date, url, text[:20000]))
+                for cve in cves:
+                    con.execute("INSERT INTO advisory_cve VALUES (?,?,?)", (VUL_SOURCE, nid, cve))
+                    # NVD 에 아직 없는 국산 제품 CVE 는 게시판의 점수를 쓴다. 있으면 NVD 값을 그대로 둔다.
+                    con.execute("INSERT OR IGNORE INTO cve VALUES (?,?,?,?,?,?,?,?)",
+                                (cve, date, date, title.split("|")[-1].strip(), float(cvss) if cvss else None, "",
+                                 "", severity.upper()))
+                con.executemany("INSERT INTO advisory_product VALUES (?,?,?,?,?,?,?)",
+                                [(VUL_SOURCE, nid, cve, *row[1:]) for row in products for cve in ([row[0]] if row[0] else cves or [""])])
+            new += 1
+            time.sleep(delay)
+        log(f"  {VUL_SOURCE} {page}/{pages}쪽 (신규 {new}건)")
+
+
 # ---------------------------------------------------------------- 국외 권고
 
 # CISA 는 KEV 목록으로 반영한다 (권고 RSS 는 자동 수집 요청을 거부함)
@@ -381,6 +438,7 @@ def update_all(con, years=None, kisa_pages=30, log=print):
     for name, job in (("NVD", lambda: update_nvd(con, years, log)),
                       ("CISA KEV", lambda: update_kev(con, log)),
                       ("KISA", lambda: update_kisa(con, kisa_pages, log)),
+                      (VUL_SOURCE, lambda: update_kisa_vul(con, kisa_pages, log)),
                       ("국외 권고", lambda: update_intl(con, log))):
         log(f"[{name}] 수집 시작")
         try:
@@ -388,7 +446,7 @@ def update_all(con, years=None, kisa_pages=30, log=print):
         except Exception as e:  # 한 곳이 막혀도 나머지는 계속
             failed.append(name)
             log(f"  실패: {e}")
-    if len(failed) < 4:
+    if len(failed) < 5:
         with con:
             db.set_meta(con, "updated", dt.datetime.now().strftime("%Y-%m-%d %H:%M"))
             db.set_meta(con, "failed_sources", ", ".join(failed))

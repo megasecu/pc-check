@@ -1,6 +1,6 @@
-# 매일 취약점 정보를 모아 exe·DB·웹사이트를 만들고 GitHub Pages 에 올린다.
+# 매일 취약점 정보를 모아 점검 스크립트·DB·웹사이트를 만들고 GitHub Pages 에 올린다.
 # 사용 전: 저장소 Settings > Pages > Source 를 "GitHub Actions" 로 지정.
-# 보안: 외부 액션은 커밋 SHA 로, 빌드 도구는 해시로 고정. 빌드에는 읽기 권한만 주고 배포 권한은 deploy 에만 준다.
+# 보안: 외부 액션은 커밋 SHA 로 고정. 빌드에는 읽기 권한만 주고 배포 권한은 deploy 에만 준다.
 name: publish
 on:
   schedule:
@@ -12,7 +12,7 @@ concurrency:
   group: pages
 jobs:
   build:
-    runs-on: windows-latest   # exe 를 만들어야 해서 Windows
+    runs-on: windows-latest   # PowerShell 점검 스크립트를 시험하려고 Windows
     timeout-minutes: 60
     env:
       PYTHONIOENCODING: utf-8
@@ -23,7 +23,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
-      - run: pip install --require-hashes -r .github/requirements-build.txt
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: data/vuln.db
@@ -34,9 +33,7 @@ jobs:
         # 일부 출처가 실패해도 계속한다. 배포해도 되는지는 다음 단계(site)가 판단한다.
         run: python -m vulnscan update; exit 0
       - name: 패키지와 사이트 만들기
-        run: python -m vulnscan site --url "$env:SITE_URL"
-        env:
-          SITE_URL: ${{ vars.SITE_URL }}
+        run: python -m vulnscan site
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
           path: site

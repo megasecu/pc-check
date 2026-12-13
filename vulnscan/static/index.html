@@ -10,24 +10,23 @@
 </head>
 <body>
   <a class="skip" href="#view">본문으로 바로 가기</a>
-  <header>
-    <div class="wrap">
-      <a class="brand" href="#check">PC 보안 점검</a>
+  <header class="top">
+    <div>
+      <a class="brand" href="#">PC 보안 점검</a>
       <nav aria-label="주 메뉴">
-        <a href="#check">내 PC 점검</a>
-        <a href="#dashboard">위험 현황</a>
-        <a href="#advisory">해결 권고</a>
-        <a href="#cve">CVE 검색</a>
+        <a href="#" data-nav="home">오늘의 현황</a>
+        <a href="#check" data-nav="check">내 PC 점검</a>
+        <a href="#info" data-nav="info">취약점 정보</a>
+        <a href="#search" data-nav="search">프로그램 검색</a>
       </nav>
+      <p id="asof"></p>
     </div>
   </header>
-  <main id="view" class="wrap" tabindex="-1">
-    <noscript>이 사이트는 JavaScript를 켜야 볼 수 있습니다. 점검 도구는 <a href="downloads/PC-Check.zip">여기에서 내려받을</a> 수 있습니다.</noscript>
+  <main>
+    <div id="view" tabindex="-1">
+      <noscript>이 사이트는 JavaScript를 켜야 볼 수 있습니다. 점검 도구는 <a href="downloads/PC-Check.zip">여기에서 내려받을</a> 수 있습니다.</noscript>
+    </div>
   </main>
-  <footer class="wrap">
-    출처: NVD, CISA KEV, KISA 보호나라, Microsoft Security Response Center, CERT/CC.
-    This product uses data from the NVD API but is not endorsed or certified by the NVD.
-  </footer>
   <script src="app.js"></script>
 </body>
 </html>

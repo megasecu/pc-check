@@ -1,56 +1,107 @@
-"""점검 결과 대시보드, 상세 리포트, CSV, JSON 생성."""
-import csv
+"""점검 결과 보고서: 요약(점수와 개선 조치) 한 쪽, 상세 분석 한 쪽."""
 import datetime as dt
-import json
 import os
+import re
 from html import escape
 from pathlib import Path
 
 from . import db
 from .match import level
 
-MAX_PER_PROGRAM = 50
 
-# 웹(static/app.css)과 같은 색·글꼴. 주인공은 '지금 버전'과 '권장 버전' 한 쌍
+# 보안 점수는 100점에서 뺀다. 프로그램은 위험 등급, 설정은 중요도에 따라. 영역마다 한도가 있다.
+PROGRAM_COST = {"긴급": 20, "높음": 10, "보통": 5, "낮음": 2}
+SETTING_COST = {"상": 10, "중": 5, "하": 2}
+PROGRAM_MAX, SETTING_MAX = 60, 40
+
+# 취약점의 영어 설명에서 뽑는 한글 유형. 보고서, 웹 검색, PowerShell 스크립트가 같이 쓴다.
+TYPES = [
+    ("코드 실행", r"code execution|execut\w+ (arbitrary |malicious )?(code|commands?)|run arbitrary code|(code|command) injection"),
+    ("권한 상승", r"privilege escalation|(escalat|elevat)\w+ (of |their |its )?privileges?|elevation of privilege|gain (elevated |root |admin\w* |system )?privileges"),
+    ("정보 유출", r"information disclosure|disclos\w+ (sensitive )?information|sensitive information|information leak|leak\w* (sensitive )?(data|information|memory)"),
+    ("서비스 거부", r"denial[- ]of[- ]service|\bcrash"),
+    ("인증 우회", r"authentication bypass|bypass\w* authentication|improper authentication|missing authentication"),
+    ("보안 기능 우회", r"bypass"),
+    ("위장(스푸핑)", r"spoof"),
+    ("메모리 오류", r"use[- ]after[- ]free|buffer overflow|out[- ]of[- ]bounds|memory corruption|type confusion|double free|null pointer"),
+    ("스크립트 삽입(XSS)", r"cross[- ]site scripting|\bxss\b"),
+    ("SQL 삽입", r"sql injection"),
+    ("경로 조작", r"(path|directory) traversal"),
+]
+REMOTE = r"remote|over a network|network[- ]adjacent"
+# 그대로 두면 생길 수 있는 일. 위험한 순서.
+EFFECTS = [
+    ("원격 코드 실행", "공격자가 만든 웹페이지나 파일을 여는 것만으로 내 PC에서 악성 프로그램이 실행될 수 있습니다."),
+    ("코드 실행", "악성 파일을 열면 원하지 않는 명령이 실행될 수 있습니다."),
+    ("권한 상승", "공격자가 관리자 권한을 얻어 PC 전체를 조작할 수 있습니다."),
+    ("인증 우회", "로그인하지 않은 사람이 기능을 쓸 수 있습니다."),
+    ("정보 유출", "저장된 비밀번호나 문서 같은 정보가 밖으로 새어 나갈 수 있습니다."),
+    ("보안 기능 우회", "프로그램의 보호 장치를 피해 공격할 수 있습니다."),
+    ("위장(스푸핑)", "가짜 화면이나 주소를 진짜처럼 보이게 속일 수 있습니다."),
+    ("메모리 오류", "프로그램이 오작동해 다른 공격의 발판이 됩니다."),
+    ("서비스 거부", "프로그램이 멈추거나 강제로 꺼질 수 있습니다."),
+    ("스크립트 삽입(XSS)", "웹 화면에 악성 코드를 끼워 넣을 수 있습니다."),
+    ("SQL 삽입", "저장된 데이터를 훔치거나 바꿀 수 있습니다."),
+    ("경로 조작", "허용되지 않은 파일을 읽거나 덮어쓸 수 있습니다."),
+]
+
+
+def kinds(description):
+    """한글 유형 목록. '인증 우회'가 있으면 '보안 기능 우회'는 겹치므로 뺀다."""
+    found = [label for label, rx in TYPES if re.search(rx, description, re.I)]
+    if "코드 실행" in found and re.search(REMOTE, description, re.I):
+        found[found.index("코드 실행")] = "원격 코드 실행"
+    if "인증 우회" in found and "보안 기능 우회" in found:
+        found.remove("보안 기능 우회")
+    return found
+
+# 웹(static/app.css)과 같은 색·글꼴·카드. PowerShell 스크립트도 이 값을 그대로 쓴다.
 CSS = """
-:root{
-  --font:'Microsoft GothicNeo','MS GothicNeo','Microsoft NeoGothic','Malgun Gothic',sans-serif;
-  --ground:#EEF1F6; --surface:#FFFFFF; --ink:#0C1B33; --muted:#4A5772; --rule:#D5DBE7;
-  --signal:#2446D8; --alert:#C62F3D; --safe:#0F7A5A; --safe-soft:#E2F3EC; --warm:#FBE3B5; --hot:#F9C7A8;
-  --r-panel:14px; --r-control:8px; --r-chip:5px;
-}
+:root{--font:'Microsoft GothicNeo','MS GothicNeo','Microsoft NeoGothic','Noto Sans KR','Malgun Gothic',sans-serif;
+--bg:#F8FAFC;--card:#FFF;--ink:#1E293B;--muted:#475569;--rule:#E2E8F0;--primary:#2563EB;--primary-dark:#1D4ED8;--primary-soft:#EFF4FF;
+--danger:#B91C1C;--safe:#047857;--safe-soft:#ECFDF5;--shadow:0 1px 2px rgb(15 23 42 / .06),0 4px 16px rgb(15 23 42 / .06)}
 *{box-sizing:border-box}html,body{overflow-x:clip}
-body{margin:0;background:var(--ground);color:var(--ink);font:16px/1.65 var(--font);word-break:keep-all;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-main{max-width:960px;margin:0 auto;padding:40px 20px 64px}
-h1{font-size:30px;line-height:1.3;margin:0;letter-spacing:-0.025em}h2{font-size:21px;margin:44px 0 14px}
-.muted{color:var(--muted);font-size:14px}
-.summary{display:flex;flex-wrap:wrap;gap:20px 36px;align-items:center;margin-top:24px;padding:26px 30px;border-radius:var(--r-panel);background:var(--ink);color:var(--surface)}
-.summary .muted{color:var(--rule)}.score{font-size:64px;font-weight:700;line-height:1}
-.say{flex:1;min-width:260px}.say strong{font-size:23px}.say p{margin:4px 0 0}
-.item{background:var(--surface);border-radius:var(--r-panel);padding:22px 26px;margin-bottom:12px}
-.item h3{margin:0;font-size:20px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
-.pair{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px;margin:14px 0}
-.pair div{padding:12px 16px;border-radius:var(--r-chip);background:var(--ground)}.pair .to{background:var(--safe-soft);color:var(--safe)}
-.pair dt{font-size:14px}.pair dd{margin:2px 0 0;font-size:26px;font-weight:700;line-height:1.3}
-.acts{display:flex;flex-wrap:wrap;gap:16px;align-items:center}
-.rec{font-weight:700;color:var(--safe)}
-.level{display:inline-block;padding:1px 9px;border-radius:var(--r-chip);font-size:14px;font-weight:700;white-space:nowrap;background:var(--rule);color:var(--ink)}
-.긴급{background:var(--alert);color:var(--surface)}.높음{background:var(--hot)}.보통{background:var(--warm)}
-a{color:var(--signal);text-underline-offset:3px}a:focus-visible,summary:focus-visible{outline:3px solid var(--signal);outline-offset:2px}
-a.btn{display:inline-flex;align-items:center;min-height:46px;padding:0 22px;border-radius:var(--r-control);background:var(--signal);color:var(--surface);text-decoration:none;font-weight:700}
-.scroll{overflow-x:auto;background:var(--surface);border-radius:var(--r-panel);padding:4px 20px}
-table{border-collapse:collapse;width:100%;font-size:14px}
-th,td{text-align:left;vertical-align:top;padding:12px 14px 12px 0;border-bottom:1px solid var(--rule)}th{color:var(--muted);white-space:nowrap}
-.nw{white-space:nowrap}
-details{margin-top:28px}summary{cursor:pointer;min-height:32px;font-weight:700;margin-bottom:10px}
-.note{margin-top:40px}
-@media(max-width:600px){.pair{grid-template-columns:minmax(0,1fr)}.pair dd{font-size:22px}}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 var(--font);word-break:keep-all;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+a{color:var(--primary-dark);text-underline-offset:3px}a:focus-visible{outline:3px solid var(--primary);outline-offset:2px}
+header{background:var(--card);border-bottom:1px solid var(--rule)}
+header div{max-width:1100px;margin:0 auto;padding:8px 16px;display:flex;gap:8px 24px;align-items:center;flex-wrap:wrap}
+header b{font-size:16px}header nav{display:flex;gap:4px}
+header nav a{display:flex;align-items:center;min-height:44px;padding:0 14px;border-radius:10px;color:var(--muted);text-decoration:none}
+header nav a.on{background:var(--primary-soft);color:var(--primary-dark);font-weight:800}
+header span{margin-left:auto;font-size:13px;color:var(--muted)}
+main{max-width:1100px;margin:0 auto;padding:20px 16px 48px}
+h1{font-size:26px;line-height:1.35;margin:0 0 2px;letter-spacing:-.02em}h2{font-size:17px;margin:28px 0 12px}h3{font-size:15px;margin:22px 0 8px}
+.muted{color:var(--muted);font-size:13px}
+.card,.scroll{background:var(--card);border:1px solid var(--rule);border-radius:14px;box-shadow:var(--shadow)}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr));gap:18px;margin:18px 0}
+.summary{display:flex;align-items:center;gap:22px;padding:20px 24px}
+.summary strong{display:block;font-size:18px;line-height:1.45}.summary p{margin:4px 0 0}
+.ring{width:108px;height:108px;flex:none;border-radius:50%;border:10px solid var(--safe);display:grid;place-content:center;text-align:center;line-height:1.2}
+.ring b{font-size:30px}.ring span{font-size:12px;color:var(--muted)}.ring.act{border-color:var(--danger)}.ring.act b{color:var(--danger)}
+.ring.warn{border-color:#D97706}.ring.warn b{color:#92400E}
+.part{padding:18px 24px}.part strong{display:block;font-size:24px;line-height:1.3;color:var(--danger)}.part strong.zero{color:var(--safe)}.part p{margin:2px 0 0}
+.lead{margin:0 0 12px}
+.item{padding:18px 22px;margin:0 0 14px}.item h3{margin:0 0 8px;font-size:16px}.item p{margin:6px 0}.item ul{margin:4px 0 10px;padding-left:20px}.item li{margin:3px 0}
+.chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.alert{color:var(--danger);font-weight:700}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:14px}
+th{text-align:left;font-size:13px;color:var(--muted);padding:10px 14px;border-bottom:1px solid var(--rule);white-space:nowrap}
+td{vertical-align:top;padding:12px 14px;border-bottom:1px solid var(--rule)}tr:last-child td{border-bottom:0}
+.nw{white-space:nowrap}.how{min-width:14em}.text{min-width:18em}
+.level{display:inline-block;min-width:44px;text-align:center;padding:1px 9px;border-radius:999px;font-size:13px;font-weight:700;white-space:nowrap;background:#E9EFF8}
+.긴급{background:var(--danger);color:#fff}.높음{background:#FFEDD5;color:#9A3412}.보통{background:#FEF3C7;color:#92400E}
+.ok{background:var(--safe-soft);color:var(--safe)}
+.ver{display:inline-block;white-space:nowrap;padding:1px 10px;border-radius:8px;background:var(--safe-soft);color:var(--safe);font-weight:800}
+a.btn{display:inline-flex;align-items:center;min-height:36px;padding:0 14px;border-radius:10px;background:var(--primary);color:#fff;text-decoration:none;font-weight:700;white-space:nowrap}
+a.btn:hover{background:var(--primary-dark)}
+@media(max-width:760px){header span{margin-left:0;width:100%}
+.stack thead{display:none}.stack,.stack tbody{display:block}.stack tr{display:flex;flex-wrap:wrap;gap:4px 12px;padding:14px 16px;border-bottom:1px solid var(--rule)}
+.stack td{display:block;border:0;padding:0;min-width:0}.stack td[data-label]::before{content:attr(data-label) " ";color:var(--muted)}.stack .how,.stack .text{flex:1 1 100%}}
+@media print{header nav,a.btn{display:none}}
 """
 
 
-def _badge(score):
-    lv = level(score)
-    return f'<span class="level {lv.split()[-1]}">{lv}</span>'
+def _badge(name):
+    return f'<span class="level {name.split()[-1]}">{name}</span>'
 
 
 def _link(url, text, cls=""):
@@ -59,95 +110,174 @@ def _link(url, text, cls=""):
     return f'<a class="{cls}" href="{escape(url)}" target="_blank" rel="noreferrer">{escape(text)}</a>'
 
 
-def _page(title, body):
+def _page(title, here, pages, note, body):
+    """pages: [(주소, 이름)], here: 지금 쪽의 번호."""
+    nav = "".join(f"<a href='{escape(href)}' class='{'on' if n == here else ''}'>{text}</a>" for n, (href, text) in enumerate(pages))
     return (f"<!doctype html><html lang='ko'><head><meta charset='utf-8'>"
             f"<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">"
             f"<meta name='viewport' content='width=device-width,initial-scale=1'><title>{escape(title)}</title>"
-            f"<style>{CSS}</style></head><body><main>{body}</main></body></html>")
+            f"<style>{CSS}</style></head><body><header><div><b>PC 보안 점검</b><nav>{nav}</nav><span>{note}</span></div></header>"
+            f"<main>{body}</main></body></html>")
 
 
-URGENT = 70  # 이 점수 이상은 '지금 조치'
+def _table(heads, rows):
+    """좁은 화면에서는 한 줄씩 쌓는다. rows: [[(내용, 클래스, 쌓을 때 붙일 이름)]]"""
+    body = "".join("<tr>" + "".join(
+        f"<td{f' class=\"{cls}\"' if cls else ''}{f' data-label=\"{label}\"' if label else ''}>{html}</td>" for html, cls, label in row) + "</tr>"
+        for row in rows)
+    return ("<div class='scroll'><table class='stack'><thead><tr>" + "".join(f"<th>{h}</th>" for h in heads)
+            + "</tr></thead><tbody>" + body + "</tbody></table></div>")
 
 
-def _items(items, detail):
-    """조치 목록. items: [(상세 리포트 앵커 번호, 프로그램)]"""
-    out = []
-    for i, p in items:
+def security_score(result):
+    """programs, settings: 영역별로 깎을 점수의 합(한도 적용 전). score: 100에서 한도까지 뺀 값."""
+    programs = sum(PROGRAM_COST[level(p["score"])] for p in result["programs"] if p["findings"])
+    items = (result.get("security") or {}).get("items", [])
+    settings = sum(SETTING_COST[c["level"]] for c in items if c["ok"] is False)
+    checked = any(c["ok"] is not None for c in items)
+    return {"score": 100 - min(programs, PROGRAM_MAX) - min(settings, SETTING_MAX),
+            "programs": programs, "settings": settings, "checked": checked}
+
+
+def grade(score):
+    return "안전" if score >= 90 else "주의" if score >= 70 else "위험" if score >= 40 else "매우 위험"
+
+
+def _part_card(title, total, limit, detail):
+    lost = min(total, limit)
+    over = f" 합계는 {total}점이지만 {limit}점까지만 뺍니다." if total > limit else ""
+    return (f"<div class='card part'><div>{title}</div><strong{'' if lost else ' class=\"zero\"'}>{f'-{lost}점' if lost else '감점 없음'}</strong>"
+            f"<p class='muted'>{detail}{over}</p></div>")
+
+
+RANK = {"긴급": 0, "높음": 1, "보통": 2, "낮음": 3}
+SETTING_RANK = {"상": "높음", "중": "보통", "하": "낮음"}
+
+
+def actions(result, detail):
+    """개선 조치 목록: 업데이트할 프로그램과 바꿀 설정을 급한 순서로 합친다. [(우선순위, 항목, 지금, 권장, 감점, 조치)]"""
+    items = []
+    risky = [p for p in result["programs"] if p["findings"]]
+    for i, p in enumerate(risky):
         kev = sum(f["kev"] for f in p["findings"])
-        get = _link(p["download"], "업데이트 받기", "btn") if p["download"] else ""
-        note = f"<p class='muted'>{escape(p['note'])}</p>" if p["note"] else ""
-        out.append(f"<article class='item'><h3>{escape(p['name'])} {_badge(p['score'])}</h3>"
-                   f"<dl class='pair'><div><dt>지금 버전</dt><dd>{escape(p['checked_version'])}</dd></div>"
-                   f"<div class='to'><dt>권장 버전</dt><dd>{escape(p['recommended'])}</dd></div></dl>{note}"
-                   f"<div class='acts'>{get}<a href='{detail}#p{i}'>상세 보기</a>"
-                   f"<span class='muted'>취약점 {len(p['findings']):,}건{f', 실제 악용 {kev}건' if kev else ''}</span></div></article>")
-    return "".join(out)
+        note = f"<div class='muted'>{escape(p['note'])}</div>" if p["note"] else ""
+        how = _link(p["download"], "업데이트 받기", "btn") if p["download"] else "공급사에서 최신 버전 설치"
+        count = f"<div class='muted'>프로그램, <a class='nw' href='{detail}#p{i}'>취약점 {len(p['findings']):,}건</a>{f', 실제 악용 {kev}건' if kev else ''}</div>"
+        items.append((level(p["score"]), f"<b>{escape(p['name'])}</b>{count}", f"<span class='nw'>{escape(p['checked_version'])}</span>",
+                      f"<span class='ver'>{escape(p['recommended'].replace(' 최신 버전', ''))}</span>{note}", f"-{PROGRAM_COST[level(p['score'])]}점", how))
+    sec = result.get("security") or {}
+    for c in sec.get("items", []):
+        if c["ok"] is False:
+            items.append((SETTING_RANK[c["level"]], f"<b>{escape(c['name'])}</b><div class='muted'>보안 설정</div>", escape(c["current"]),
+                          f"<span class='ver'>{escape(c['recommend'])}</span>", f"-{SETTING_COST[c['level']]}점", _setting_action(c)))
+    items.sort(key=lambda x: RANK.get(x[0], 3))
+    for p in result["programs"]:
+        for a in p["review"]:
+            items.append(("확인", f"<b>{escape(p['name'])}</b><div class='muted'>{_link(a['url'], a['title'])}</div>",
+                          escape(p["checked_version"]), f"영향 버전 {escape(a['affected'])}", "-", "버전 직접 확인"))
+    for c in sec.get("items", []):
+        if c.get("manual"):
+            items.append(("확인", f"<b>{escape(c['name'])}</b><div class='muted'>보안 설정</div>", escape(c["current"]),
+                          f"<span class='ver'>{escape(c['recommend'])}</span>", "-", _setting_action(c)))
+    return items
+
+
+def _setting_action(c):
+    """바꾸는 방법. 바로 열 수 있는 설정 화면이 있으면 버튼을 붙인다."""
+    how = escape(c["fix"])
+    if str(c.get("open", "")).startswith(("ms-settings:", "windowsdefender:")):
+        how = f"<a class='btn' href='{escape(c['open'])}'>설정 열기</a><div class='muted'>{how}</div>"
+    return how
 
 
 def build_dashboard(result, host, stats, warnings, detail_name):
-    """지금 조치할 것만 보여준다."""
-    risky = [p for p in result["programs"] if p["findings"]]
-    review = [p for p in result["programs"] if p["review"]]
-    now = [(i, p) for i, p in enumerate(risky) if p["score"] >= URGENT]
-    later = [(i, p) for i, p in enumerate(risky) if p["score"] < URGENT]
-    score = result["score"]
+    """첫 쪽: 보안 점수, 깎인 이유, 개선 조치."""
     detail = escape(detail_name)
-    if now:
-        headline = f"지금 업데이트할 프로그램이 {len(now)}개 있습니다"
-        todo = f"<b>{escape(now[0][1]['name'])}</b>부터 업데이트하세요."
-    elif later:
-        headline, todo = "급한 항목은 없습니다", f"여유 있을 때 {len(later)}개 프로그램을 업데이트해 주세요."
+    s = security_score(result)
+    score = s["score"]
+    risky = [p for p in result["programs"] if p["findings"]]
+    bad = [c for c in (result.get("security") or {}).get("items", []) if c["ok"] is False]
+    unknown = sum(c["ok"] is None for c in (result.get("security") or {}).get("items", []))
+    head = {"안전": "잘 관리되고 있습니다", "주의": "몇 가지를 고치면 더 안전합니다",
+            "위험": "지금 조치가 필요합니다", "매우 위험": "바로 조치해 주세요"}[grade(score)]
+    ring = "" if score >= 90 else " warn" if score >= 70 else " act"
+    hero = (f"<div class='cards'><div class='card summary'><div class='ring{ring}' role='img' aria-label='보안 점수 {score}점, 100점 만점'>"
+            f"<b>{score}</b></div><div><strong>{grade(score)}: {head}</strong></div></div></div>")
+    parts = _part_card("프로그램 취약점", s["programs"], PROGRAM_MAX,
+                       f"업데이트가 필요한 프로그램 {len(risky)}개." if risky else "업데이트가 필요한 프로그램이 없습니다.")
+    if s["checked"]:
+        parts += _part_card("PC 보안 설정", s["settings"], SETTING_MAX,
+                            (f"권장과 다른 설정 {len(bad)}개." if bad else "확인한 설정은 모두 권장대로입니다.")
+                            + (f" 확인하지 못한 {unknown}개는 빼지 않았습니다." if unknown else ""))
     else:
-        headline, todo = "지금 조치할 항목이 없습니다", "프로그램을 항상 최신 버전으로 유지해 주세요."
-    out = ["<h1>내 PC 보안 점검 결과</h1>",
-           f"<div class='muted'>{escape(host['host'])} PC, {dt.datetime.now():%Y년 %m월 %d일 %H:%M} 점검</div>",
-           f"<section class='summary'><div><div class='score'>{score}</div>"
-           "<div class='muted'>위험 점수 (100점이 가장 위험)</div></div>"
-           f"<div class='say'><strong>{headline}</strong><p>{todo}</p></div></section>"]
-    if now:
-        out.append("<h2>지금 조치하세요</h2>" + _items(now, detail))
-    if later:
-        out.append(f"<details><summary>여유 있을 때 조치 ({len(later)}개)</summary>{_items(later, detail)}</details>")
-    if review:
-        out.append("<h2>버전을 직접 확인하세요</h2><ul>")
-        for p in review:
-            for a in p["review"]:
-                out.append(f"<li><b>{escape(p['name'])}</b> {escape(p['checked_version'])}: {_link(a['url'], a['title'])}"
-                           f" <span class='muted'>(영향 버전: {escape(a['affected'])})</span></li>")
-        out.append("</ul>")
-    out.append("<div class='note muted'>" + "<br>".join(map(escape, warnings)) +
-               f"<br>취약점 정보 기준: {escape(stats['updated'] or '기록 없음')}</div>")
-    return _page(f"PC 보안 점검 - {host['host']}", "".join(out))
+        parts += ("<div class='card part'><div>PC 보안 설정</div><p><b>확인하지 못했습니다.</b> 안전하다는 뜻이 아닙니다. "
+                  "점수에는 프로그램만 반영했습니다.</p></div>")
+    items = actions(result, detail)
+    rows = [[(_badge(rank), "nw", ""), (name, "", ""), (old, "", "지금"), (new, "", "권장"), (cost, "nw", "감점"), (how, "how", "")]
+            for rank, name, old, new, cost, how in items]
+    todo = ("<p class='muted lead'>'설정 열기'를 누르면 Windows 설정 화면이 열립니다. 브라우저가 열지 물으면 '열기'를 누르세요. "
+            "바꾼 뒤 다시 점검하면 점수에 반영됩니다.</p>"
+            + _table(["우선순위", "항목", "지금", "권장", "감점", "조치하기"], rows) if rows
+            else "<div class='card summary'><p>지금 조치할 항목이 없습니다.</p></div>")
+    body = (f"<h1>내 PC 보안 점수</h1><div class='muted'>{escape(host['host'])} PC, {dt.datetime.now():%Y년 %m월 %d일 %H:%M} 점검</div>"
+            f"{hero}<div class='cards'>{parts}</div><h2>개선 조치 {len(items)}건</h2>{todo}"
+            f"<p class='muted'>{'<br>'.join(map(escape, warnings))}</p>")
+    return _page(f"PC 보안 점검 - {host['host']}", 0, [("#", "요약과 조치"), (detail_name, "상세 분석")],
+                 f"정보 기준일 {escape((stats['updated'] or '기록 없음')[:10])}", body)
+
+
+def _program_card(i, p):
+    findings = p["findings"]
+    counts = {name: 0 for name in RANK}
+    effects = {}
+    for f in findings:
+        counts[level(f["score"]) if f["score"] else "낮음"] += 1
+        for kind in kinds(f["description"]):
+            effects[kind] = effects.get(kind, 0) + 1
+    chips = "".join(f"<span class='level {name}'>{name} {n:,}</span>" for name, n in counts.items() if n)
+    kev = sum(f["kev"] for f in findings)
+    risks = [f"<li><b>{kind}</b> {effects[kind]:,}건: {text}</li>" for kind, text in EFFECTS if kind in effects][:4]
+    links = {a["url"]: a for f in findings for a in f["advisories"]}
+    notices = "".join(f"<li>{_link(a['url'], a['title'])}</li>" for a in list(links.values())[:3])
+    button = _link(p["download"], "업데이트 받기", "btn") if p["download"] else "공급사에서 최신 버전을 설치하세요."
+    note = f"<p class='muted'>{escape(p['note'])}</p>" if p["note"] else ""
+    return (f"<section class='card item' id='p{i}'><h3>{_badge(level(p['score']))} {escape(p['name'])}</h3>"
+            f"<p class='muted'>지금 버전 {escape(p['checked_version'])}</p>"
+            f"<p class='chips'><b>취약점 {len(findings):,}건</b>{chips}</p>"
+            + (f"<p class='alert'>이 가운데 {kev:,}건은 실제 공격에 이미 쓰였습니다.</p>" if kev else "")
+            + (f"<p><b>그대로 두면</b></p><ul>{''.join(risks)}</ul>" if risks else "")
+            + (f"<p><b>국내 보안 권고</b></p><ul>{notices}</ul>" if notices else "")
+            + f"<p>해결: <span class='ver'>{escape(p['recommended'].replace(' 최신 버전', ''))}</span> 으로 업데이트</p>{note}<p>{button}</p></section>")
+
+
+def _setting_card(c):
+    badge = "<span class='level 긴급'>취약</span>" if c["ok"] is False else "<span class='level'>직접 확인</span>"
+    why = f"<p><b>왜 위험한가</b><br>{escape(c['why'])}</p>" if c.get("why") else ""
+    return (f"<section class='card item'><h3>{badge} {escape(c['name'])}</h3>"
+            f"<p>지금: <b>{escape(c['current'])}</b> · 권장: <span class='ver'>{escape(c['recommend'])}</span></p>{why}"
+            f"<p><b>바꾸는 방법</b></p><div>{_setting_action(c)}</div></section>")
 
 
 def build_detail(result, host, dashboard_name):
-    out = [f"<p><a href='{escape(dashboard_name)}'>대시보드로 돌아가기</a></p><h1>상세 리포트</h1>",
-           f"<div class='muted'>{escape(host['host'])} PC, {dt.datetime.now():%Y-%m-%d %H:%M}</div>"]
+    """둘째 쪽: 프로그램마다 얼마나 위험한지, 설정마다 왜 위험한지."""
+    out = [f"<h1>상세 분석</h1><div class='muted'>{escape(host['host'])} PC, {dt.datetime.now():%Y년 %m월 %d일 %H:%M}</div>",
+           "<h2>프로그램 위험</h2>"]
     risky = [p for p in result["programs"] if p["findings"]]
     if not risky:
-        out.append("<p>표시할 취약점이 없습니다.</p>")
-    for i, p in enumerate(risky):
-        out.append(f"<h2 id='p{i}'>{_badge(p['score'])} {escape(p['name'])} {escape(p['checked_version'])}</h2>"
-                   f"<p>권장 버전 <span class='rec'>{escape(p['recommended'])}</span> · 취약점 {len(p['findings']):,}건. {escape(p['note'])}</p>"
-                   "<div class='scroll'><table><tr><th>취약점</th><th>점수</th><th>CVSS</th><th>해결 버전</th><th>근거</th><th>설명과 관련 권고</th></tr>")
-        for f in p["findings"][:MAX_PER_PROGRAM]:
-            cve = f["id"]
-            cell = _link(f"https://nvd.nist.gov/vuln/detail/{cve}", cve) if cve.startswith("CVE-") else escape(cve)
-            if f["kev"]:
-                cell += "<br><span class='level 긴급'>실제 악용</span>"
-            cvss = "미평가<br><span class='muted'>5.0으로 계산</span>" if f["cvss"] is None else f"{f['cvss']} (v{f['cvss_version']})"
-            adv = "".join(f"<br>▸ {_link(a['url'], a['title'])} <span class='muted'>{escape(a['date'])}</span>" for a in f["advisories"])
-            out.append(f"<tr><td class='nw'>{cell}</td><td>{f['score']}</td><td class='nw'>{cvss}</td><td class='nw'>{escape(f['fixed'] or '-')}</td>"
-                       f"<td class='nw'>{escape(f['confidence'])}</td><td>{escape(f['description'][:300])}{adv}</td></tr>")
-        out.append("</table></div>")
-        if len(p["findings"]) > MAX_PER_PROGRAM:
-            out.append(f"<p class='muted'>위험한 순서로 {MAX_PER_PROGRAM}건만 표시했습니다. 전체 목록은 함께 저장된 CSV 파일에 있습니다.</p>")
-    out.append("<h2>점수는 이렇게 계산합니다</h2><ul>"
-               "<li>취약점: CVSS×10. 평가 전이면 5.0으로 봅니다. 실제 악용이 확인되면 20점을 더하고 최소 90점, 국내 권고 대상이면 5점을 더합니다.</li>"
-               "<li>프로그램: 가장 높은 취약점 점수에 건수 가산점(5건당 1점, 최대 5점)을 더합니다.</li>"
-               "<li>PC: 가장 높은 프로그램 점수에, 나머지 취약 프로그램마다 '높음' 이상은 3점, '보통'은 1점을 더합니다(최대 100점).</li>"
-               "<li>90점 이상 긴급, 70점 이상 높음, 40점 이상 보통, 그 아래는 낮음입니다.</li></ul>")
-    return _page(f"상세 리포트 - {host['host']}", "".join(out))
+        out.append("<p>업데이트가 필요한 프로그램이 없습니다.</p>")
+    out += [_program_card(i, p) for i, p in enumerate(risky)]
+    out.append("<h2>Windows 보안 설정</h2>")
+    if not security_score(result)["checked"]:
+        out.append("<p>보안 설정을 확인하지 못했습니다. 안전하다는 뜻이 아닙니다.</p>")
+    else:
+        items = result["security"]["items"]
+        weak = sorted((c for c in items if c["ok"] is False), key=lambda c: -SETTING_COST[c["level"]])
+        out += [_setting_card(c) for c in weak + [c for c in items if c.get("manual")]]
+        rest = [c for c in items if c["ok"] is not False and not c.get("manual")]
+        out.append("<h2>그 밖의 점검 항목</h2>" + _table(["결과", "항목", "지금", "막아 주는 위험"], [
+            [("<span class='level ok'>양호</span>" if c["ok"] else "<span class='level'>확인 불가</span>", "nw", ""),
+             (f"<b>{escape(c['name'])}</b>", "", ""), (escape(c["current"]), "", "지금"), (escape(c.get("why", "")), "text", "")] for c in rest]))
+    return _page(f"상세 분석 - {host['host']}", 1, [(dashboard_name, "요약과 조치"), ("#", "상세 분석")], "점검 결과는 이 PC에만 저장됩니다", "".join(out))
 
 
 def _safe_cell(v):
@@ -156,7 +286,7 @@ def _safe_cell(v):
 
 
 def warnings_for(con, stats):
-    out = ["취약점 정보가 공개된 주요 프로그램을 대상으로 점검합니다. Windows 업데이트는 'Windows Update'에서 따로 확인해 주세요."]
+    out = ["취약점 정보가 공개된 주요 프로그램을 점검합니다. Windows 업데이트는 'Windows Update'에서 따로 확인해 주세요."]
     if len(stats["years"].split(",")) < dt.date.today().year - 2001:
         out.append(f"CVE DB에 일부 연도만 들어 있습니다: {stats['years'] or '없음'}")
     if not stats["advisory"]:
@@ -189,7 +319,7 @@ def output_dir():
 
 
 def write(result, host, con, outdir=None):
-    """대시보드 HTML 경로를 돌려준다. 같은 이름의 -detail.html, .csv, .json 도 만든다."""
+    """요약 보고서 경로를 돌려준다. 같은 이름의 -detail.html 이 상세 분석이다."""
     stats = db.stats(con)
     warnings = warnings_for(con, stats)
     outdir = Path(outdir) if outdir else output_dir()
@@ -197,15 +327,4 @@ def write(result, host, con, outdir=None):
     path, detail = base.with_suffix(".html"), outdir / f"{base.name}-detail.html"
     path.write_text(build_dashboard(result, host, stats, warnings, detail.name), encoding="utf-8")
     detail.write_text(build_detail(result, host, path.name), encoding="utf-8")
-    base.with_suffix(".json").write_text(
-        json.dumps({"host": host, "db": stats, "warnings": warnings, **result}, ensure_ascii=False, indent=1),
-        encoding="utf-8")
-    with open(base.with_suffix(".csv"), "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f)
-        w.writerow(["프로그램", "현재 버전", "권장 버전", "취약점", "점수", "CVSS", "실제 악용", "해결 버전", "근거"])
-        for p in result["programs"]:
-            head = [p["name"], p["checked_version"], p["recommended"]]
-            for x in p["findings"]:
-                tail = [x["id"], x["score"], x["cvss"], "Y" if x["kev"] else "", x["fixed"], x["confidence"]]
-                w.writerow([_safe_cell(v if v is not None else "") for v in head + tail])
     return path

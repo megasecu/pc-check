@@ -1,12 +1,17 @@
 import io
 import json
+import os
+import shutil
+import subprocess
+import zipfile
 import tempfile
 import sqlite3
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from vulnscan import collect, db, match, package, report, site, updater
+from vulnscan import check, collect, common, dataset, db, match, package, psexport, report, site
 
 
 def cve(cid, score, configs=None, affected=None):
@@ -89,7 +94,7 @@ class Pipeline(unittest.TestCase):
                                        {"name": "MysteryTool", "version": "1.0", "publisher": ""}])
         path = report.write(result, {"host": "h", "os": "o"}, self.con, Path(self.tmp.name))
         page = path.read_text(encoding="utf-8")
-        self.assertIn("지금 조치하세요", page)
+        self.assertIn("개선 조치 1건", page)
         self.assertNotIn("MysteryTool", page)
 
     def test_unknown_is_not_reported_as_safe(self):
@@ -98,7 +103,7 @@ class Pipeline(unittest.TestCase):
     def test_report_escapes_and_writes(self):
         path = report.write(self.scan("Google Chrome", "139.0"), {"host": "h", "os": "o"}, self.con, Path(self.tmp.name))
         self.assertNotIn("<script>", path.read_text(encoding="utf-8"))
-        self.assertTrue(path.with_suffix(".csv").exists())
+        self.assertEqual(sorted(p.name for p in path.parent.glob("report-*")), sorted([path.name, path.stem + "-detail.html"]))
         detail = path.with_name(path.stem + "-detail.html")
         self.assertIn("140.0.1 이상", path.read_text(encoding="utf-8"))
         self.assertNotIn("<script>", detail.read_text(encoding="utf-8"))
@@ -108,6 +113,105 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(len(list(collect.iter_vulnerabilities(io.StringIO(doc), chunk=7))), 20)
         pretty = json.dumps(json.loads(doc), indent=2, separators=(",", " : "))
         self.assertEqual(len(list(collect.iter_vulnerabilities(io.StringIO(pretty), chunk=7))), 20)
+
+
+SECURITY = {"items": [
+    {"group": "g", "name": "<script>설정</script>", "level": "상", "recommend": "켜짐", "current": "꺼짐", "ok": False, "fix": "고치기"},
+    {"group": "g", "name": "둘", "level": "중", "recommend": "켜짐", "current": "켜짐", "ok": True, "fix": "-"},
+    {"group": "g", "name": "셋", "level": "하", "recommend": "켜짐", "current": "확인 불가", "ok": None, "fix": "-"}]}
+
+
+class Score(unittest.TestCase):
+    def test_points_are_taken_from_100_with_a_limit_per_area(self):
+        bad = [{"level": "상", "ok": False}] * 5 + [{"level": "하", "ok": None}]
+        result = {"programs": [{"score": 100, "findings": [1]}, {"score": 45, "findings": [1]}, {"score": 0, "findings": []}],
+                  "security": {"items": bad}}
+        self.assertEqual(report.security_score(result), {"score": 100 - 25 - 40, "programs": 25, "settings": 50, "checked": True})
+        self.assertEqual(report.security_score({"programs": [], "security": None})["score"], 100)
+
+
+class Scripts(Pipeline):
+    def unpack(self):
+        self.con.commit()
+        folder = Path(self.tmp.name)
+        psexport.write(folder / "t.db", folder / "s.zip")
+        zipfile.ZipFile(folder / "s.zip").extractall(folder / "s")
+        return folder
+
+    PROGRAMS = [{"name": n, "version": v, "publisher": p} for n, v, p in [
+        ("Google Chrome", "139.0", "Google LLC"), ("VLC media player", "3.0.21", "VideoLAN"),
+        ("가나 보안모듈", "1.0.0.5", ""), ("다라 뷰어", "2.0", ""), ("<b>x</b>", "1", "")]]
+
+    @unittest.skipUnless(shutil.which("powershell"), "Windows PowerShell 필요")
+    def test_powershell_same_result_as_python(self):
+        folder = self.unpack()
+        self.assertTrue((folder / "s" / "PC-Check.ps1").read_bytes().startswith(b"\xef\xbb\xbf"))
+        (folder / "p.json").write_text(json.dumps(self.PROGRAMS), encoding="utf-8")
+        (folder / "sec.json").write_text(json.dumps(SECURITY), encoding="utf-8")
+        run = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(folder / "s" / "PC-Check.ps1"),
+                              "-Yes", "-NoOpen", "-ProgramsJson", str(folder / "p.json"), "-SecurityJson", str(folder / "sec.json"),
+                              "-OutDir", str(folder / "out"), "-JsonOut", str(folder / "got.json")], capture_output=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        got = json.loads((folder / "got.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(list((folder / "out").iterdir())), 2)  # 요약과 상세 두 쪽
+        want = match.scan(self.con, self.PROGRAMS)
+        want["security"] = SECURITY
+        key = lambda r: (r["score"] if "score" in r else report.security_score(r)["score"], sorted((p["name"], p["score"], p["status"], p["recommended"],
+                                             sorted(f'{f["id"]}|{f["score"]}|{f["fixed"]}' if isinstance(f, dict) else f for f in p["findings"]))
+                                            for p in r["programs"]))
+        self.assertEqual(key(got), key(want))
+        for page in (folder / "out").glob("*.html"):
+            self.assertNotIn("<script>", page.read_text(encoding="utf-8"))
+
+    def test_zip_needs_only_powershell(self):
+        folder = self.unpack()
+        extensions = {p.suffix for p in (folder / "s").rglob("*") if p.is_file()}
+        self.assertEqual(extensions, {".ps1", ".json", ".txt"})
+
+    @unittest.skipUnless(shutil.which("powershell"), "Windows PowerShell 필요")
+    def test_script_asks_before_checking(self):
+        folder = self.unpack()
+        run = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                              "[Console]::OutputEncoding=[Text.Encoding]::UTF8; & .\\PC-Check.ps1 -NoOpen"],
+                             input="n\n\n", capture_output=True, encoding="utf-8", errors="replace", cwd=folder / "s", timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for text in ("결과 저장 위치", "점검을 시작하지 않았습니다"):
+            self.assertIn(text, run.stdout)
+        script = (folder / "s" / "PC-Check.ps1").read_text(encoding="utf-8-sig")  # Read-Host 의 질문은 파이프로 잡히지 않는다
+        self.assertIn("Read-Host '점검을 시작하겠습니까?", script)
+        self.assertIn("Enter 키를 누르면 종료합니다", script)
+        self.assertFalse((folder / "s" / "reports").exists() and list((folder / "s" / "reports").iterdir()))
+
+    def test_python_report_shows_settings(self):
+        self.con.commit()
+        folder = Path(self.tmp.name)
+        with mock.patch.object(db, "DEFAULT_DB", folder / "t.db"), mock.patch.object(db, "connect", lambda path=None, c=db.connect: c(folder / "t.db")):
+            path, result = check.run_check(folder, self.PROGRAMS, SECURITY, say=lambda _: None)
+        page = path.read_text(encoding="utf-8")
+        self.assertIn("권장과 다른 설정 1개", page)
+        self.assertIn("-10점", page)
+        self.assertIn("고치기", page)
+        self.assertIn("확인하지 못한 1개", page)
+        self.assertNotIn("<script>", page)
+        lines = "\n".join(check.summary_lines(path, result))
+        self.assertIn(f"{report.security_score(result)['score']}/100", lines)
+        self.assertIn("PC 보안 설정   : -10점", lines)
+        self.assertIn(str(path), lines)
+
+    def test_detail_page_explains_risk_instead_of_listing_cves(self):
+        finding = {"id": "CVE-2025-0001", "score": 100, "kev": True, "advisories": [],
+                   "description": "A remote attacker can execute arbitrary code"}
+        program = {"name": "P", "checked_version": "1", "recommended": "2 이상", "note": "", "download": "", "score": 100,
+                   "findings": [finding, {**finding, "id": "CVE-2025-0002", "score": 0, "kev": False}], "review": []}
+        setting = {"group": "g", "name": "n", "level": "상", "recommend": "r", "current": "c", "ok": False, "fix": "f", "why": "위험한 이유"}
+        page = report.build_detail({"programs": [program], "security": {"items": [setting]}}, {"host": "h"}, "d.html")
+        for text in ("긴급 1", "낮음 1", "원격 코드 실행", "위험한 이유"):
+            self.assertIn(text, page)
+        self.assertNotIn("CVE-2025-0001", page)
+
+    def test_unread_settings_are_not_reported_as_safe(self):
+        page = report.build_dashboard({"programs": [], "security": None}, {"host": "h"}, {"updated": ""}, [], "d.html")
+        self.assertIn("안전하다는 뜻이 아닙니다", page)
 
 
 class Package(Pipeline):
@@ -138,39 +242,72 @@ class StaticSite(Pipeline):
         chrome = json.loads((out / "data" / next(p["file"] for p in index if p["name"] == "Google Chrome")).read_text(encoding="utf-8"))
         self.assertEqual(chrome["cves"][0][0], "CVE-2025-0001")
         self.assertIn("CVE-2025-0001", json.loads((out / "data" / "cve" / "2025-0.json").read_text(encoding="utf-8")))
-        self.assertTrue((out / "db" / "manifest.json").exists())
-
-    def test_update_downloads_verifies_and_keeps_old_db_on_error(self):
-        out = self.publish()
-        target = Path(self.tmp.name) / "client" / "data" / "vuln.db"
-        files = {"manifest.json": out / "db" / "manifest.json", "vuln.db.gz": out / "db" / "vuln.db.gz"}
-        opener = lambda url: open(files[url.rsplit("/", 1)[1]], "rb")
-        with mock.patch.object(db, "DEFAULT_DB", target), mock.patch.object(updater, "_open", opener), \
-                mock.patch.object(updater, "_local_version", lambda: ""):
-            self.assertTrue(updater.update("https://example.test"))
-            good = target.read_bytes()
-            files["vuln.db.gz"] = out / "index.html"  # 내용이 다른 파일
-            with self.assertRaises(ValueError):
-                updater.update("https://example.test")
-            self.assertEqual(target.read_bytes(), good)
 
     def test_incomplete_db_is_not_published(self):
         self.publish()
         self.assertIn("너무 적", site.publishable(Path(self.tmp.name) / "slim" / "vuln.db"))
 
-    def test_update_rejects_db_with_triggers(self):
-        self.publish()
-        slim = Path(self.tmp.name) / "slim" / "vuln.db"
-        con = sqlite3.connect(slim)
-        con.execute("CREATE TRIGGER t AFTER INSERT ON meta BEGIN DELETE FROM cve; END")
-        con.commit()
-        con.close()
-        with self.assertRaises(ValueError):
-            updater._check(slim)
+    def test_international_advisories_are_published(self):
+        self.con.execute("INSERT INTO intl VALUES ('CERT/CC', 'https://example.test/1', 't', '2026-01-01', 'CVE-2025-0001')")
+        out = self.publish()
+        self.assertEqual(len(json.loads((out / "data" / "intl.json").read_text(encoding="utf-8"))), 1)
 
-    def test_update_requires_https(self):
-        with self.assertRaises(ValueError):
-            updater.update("http://example.test")
+
+class PcSelection(unittest.TestCase):
+    def test_server_products_are_left_out(self):
+        for name in ("Google Chrome", "AnySign4PC", "FortiClientWindows", "Acrobat Reader", ".NET Framework 4.8", "7-Zip"):
+            self.assertTrue(common.pc_product(name), name)
+        for name in ("PAN-OS 10.2", "Linux Kernel", "NetScaler ADC", "Microsoft IIS (Windows 10 1809, Windows Server 2019)", "FortiOS"):
+            self.assertFalse(common.pc_product(name), name)
+
+
+class Dataset(unittest.TestCase):
+    def test_one_row_per_program_and_cve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            con = db.connect(Path(tmp) / "v.db")
+            collect.store_cve(con, cve("CVE-2025-0001", 8.8, cpe("google", "chrome", versionEndExcluding="140.0.1")))
+            con.commit()
+            con.close()
+            software, vulns = dataset.write(Path(tmp) / "v.db", Path(tmp) / "out")
+            self.assertEqual((software[0][2], software[0][-1], len(vulns)), ("chrome", "140.0.1", 1))
+            self.assertIn("140.0.1 미만", (Path(tmp) / "out" / "vulnerability.csv").read_text(encoding="utf-8-sig"))
+            self.assertTrue((Path(tmp) / "out.zip").exists())
+
+
+class VulnerabilityBoard(Pipeline):
+    LIST = """<tr><td class="num">1</td><td><a href="/v.do?bbsId=B0000302&amp;nttId=7">
+        CVE-2026-9999 | 마바 편집기 코드 실행</a></td><td class="date" data-label="심각도 :"><span class="severity_state critical">Critical</span></td>
+        <td class="date" data-label="CVSS :"> 9.3 </td><td class="count" data-label="조회수 :">1</td><td class="date" data-label="게시일 :">2026-03-01</td></tr>"""
+    VIEW = """<div class="content_html"><table><tr><th>제품</th><th>영향받는 버전</th><th>해결 버전</th></tr>
+        <tr><td>마바 편집기</td><td>3.0 미만</td><td>3.0</td></tr></table></div><script>x()</script>"""
+
+    def test_board_entry_is_scored_and_matched(self):
+        with mock.patch.object(collect, "_text", lambda url: self.VIEW if "view.do" in url else self.LIST):
+            collect.update_kisa_vul(self.con, pages=1, log=lambda _: None, delay=0)
+            collect.update_kisa_vul(self.con, pages=1, log=lambda _: None, delay=0)  # 두 번 받아도 한 번만 저장
+        found = self.scan("마바 편집기", "2.9")["programs"][0]["findings"]
+        self.assertEqual([(f["id"], f["cvss"], f["fixed"]) for f in found], [("CVE-2026-9999", 9.3, "3.0")])
+        self.assertFalse(self.scan("마바 편집기", "3.0")["programs"][0]["findings"])
+
+
+class KoreanSearch(unittest.TestCase):
+    def test_types_are_named_in_korean(self):
+        self.assertEqual(site.kinds("Use after free allows a remote attacker to execute arbitrary code"), ["원격 코드 실행", "메모리 오류"])
+        self.assertEqual(site.kinds("Elevation of privilege in the kernel"), ["권한 상승"])
+        self.assertEqual(site.kinds("An authentication bypass"), ["인증 우회"])
+
+
+class CheckList(unittest.TestCase):
+    def test_every_setting_is_listed_on_the_web(self):
+        script = (Path(site.__file__).parent / "ps" / "security.ps1").read_text(encoding="utf-8-sig")
+        items = site.settings_checks()
+        self.assertEqual(len(items), script.count("\n        New-Check "))
+        self.assertEqual({i["level"] for i in items}, {"상", "중", "하"})
+        why = script[script.index("$Why = @{"):script.index("function Get-RegValue")]
+        for name in (i["name"] for i in items):  # 모든 항목에 위험한 이유가 있고, 명령어로 안내하지 않는다
+            self.assertIn(f"'{name}' = '", why)
+        self.assertNotIn("터미널", script)
+        self.assertNotIn("net accounts /", script)
 
 
 class Feeds(unittest.TestCase):

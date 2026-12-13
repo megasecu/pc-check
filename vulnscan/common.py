@@ -2,7 +2,9 @@
 
 빠진 프로그램은 여기에 추가한 뒤 `python -m vulnscan package` 를 다시 실행한다.
 """
-from .match import ALIASES
+import re
+
+from .match import ALIASES, clean_name
 
 # 개인용 PC 프로그램 위주라 벤더의 모든 제품을 담아도 되는 곳
 VENDORS = """
@@ -71,3 +73,25 @@ def pairs():
     listed = {(v, p) for v, names in PRODUCTS.items() for p in names.split()}
     aliased = {tuple(c.split(":", 1)) for _, cpes in ALIASES for c in cpes}
     return listed | aliased
+
+
+# 국내 PC에 설치되지만 NVD 제품 정보(CPE)가 없어 이름으로만 알 수 있는 프로그램
+KR_PC = re.compile(r"anysign|trustpki|wgear|crossuploader|d-bridge|veraport|touchen|nprotect|magicline|delfino|astx|"
+                   r"한컴|한글|알약|알집|반디집|곰플레이어|팟플레이어|카카오톡|네이버 ?웨일|"
+                   r"thinkwise|vestcert|ondiskplayer|bigfileagent", re.I)
+
+
+def pc_product(name):
+    """국내 권고의 제품명이 PC에 설치해 쓰는 프로그램인가."""
+    if KR_PC.search(name):
+        return True
+    if re.search(r"server|서버|linux|리눅스|android|안드로이드", name, re.I) and not re.search(r"windows|윈도", name, re.I):
+        return False
+    if re.search(r"for windows|\(windows|forticlient", name, re.I) and not re.search(r"\bIIS\b|server", name, re.I):
+        return True
+    parts = [clean_name(x) for x in re.split(r"\n|,| 및 ", name)]
+    parts += [re.sub(r"^(Microsoft|Adobe|Oracle|VMware) ", "", x) for x in parts]
+    return any(rx.search(x) for x in parts if x for rx, _ in ALIASES) or any(
+        x in ("Acrobat", "Acrobat Reader", "Acrobat DC", "Acrobat Reader DC", "Acrobat 2024", "Java SE", "Oracle Java SE",
+              "Bridge", "Zoom Workplace", "Zoom Rooms", "GeForce") or x.startswith((".NET Framework", "GPU Display Driver"))
+        for x in parts)

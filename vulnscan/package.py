@@ -1,42 +1,45 @@
-"""배포용 ZIP 만들기: exe + 점검에 필요한 것만 담은 DB."""
+"""배포용 ZIP 만들기: 점검 스크립트 + 점검에 필요한 것만 담은 DB."""
 import hashlib
-import importlib.util
 import json
 import shutil
 import sqlite3
-import subprocess
-import sys
-import zipfile
 
-from . import common, db, updater
+from . import common, db, psexport
 from .match import SKIP_TARGETS
 
 DIST = db.ROOT / "dist"
 ZIP = DIST / "PC-Check.zip"
 INFO = DIST / "PC-Check.json"
-EXE_NAME = "PC보안점검"
-
-README_TXT = """PC 보안 점검
-
-1. 압축 파일을 원하는 폴더에 모두 풉니다.
-2. 'PC보안점검.exe'를 더블클릭합니다. 점검이 끝나면 결과 대시보드가 브라우저에 열립니다.
-
-- 설치 목록은 PC 밖으로 보내지 않습니다.
-{update}- 취약점 DB는 Windows PC에서 흔히 쓰는 소프트웨어를 선별한 것입니다.
-- 처음 실행할 때 Windows가 '알 수 없는 게시자' 경고를 표시할 수 있습니다(코드 서명이 없는 프로그램).
-- 취약점 DB 기준일: {updated}
-
-This product uses data from the NVD API but is not endorsed or certified by the NVD.
-"""
 
 
-def build_exe(python=sys.executable):
-    """PyInstaller 가 설치된 파이썬으로 실행해야 한다."""
-    work = db.ROOT / "build"
-    subprocess.run([python, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",
-                    "--name", EXE_NAME, "--distpath", str(DIST), "--workpath", str(work),
-                    "--specpath", str(work), str(db.ROOT / "app.py")], check=True, cwd=db.ROOT)
-    return DIST / f"{EXE_NAME}.exe"
+def _select_pc(con):
+    """affected(PC 프로그램) 를 채운 뒤, 나머지 표도 단말 기준으로만 옮긴다. 서버·네트워크 장비 항목은 버린다."""
+    con.execute("CREATE TEMP TABLE keep_cve (id TEXT PRIMARY KEY)")
+    con.execute("CREATE TEMP TABLE keep_adv (source TEXT, ntt_id TEXT, PRIMARY KEY (source, ntt_id))")
+    con.execute("INSERT OR IGNORE INTO keep_cve SELECT DISTINCT cve_id FROM affected")
+    # Windows 자체의 악용 취약점: 버전 대조는 하지 않고 Windows 업데이트 안내용으로 담는다
+    con.execute("""INSERT OR IGNORE INTO keep_cve SELECT cve_id FROM full.kev_detail
+                   WHERE vendor='Microsoft' AND product LIKE 'Windows%' AND product NOT LIKE '%Server%'""")
+    pc_rows = [r for r in con.execute("SELECT * FROM full.advisory_product") if common.pc_product(r["product"])]
+    con.executemany("INSERT OR IGNORE INTO keep_cve VALUES (?)", [(r["cve_id"],) for r in pc_rows if r["cve_id"]])
+    con.executemany("INSERT OR IGNORE INTO keep_adv VALUES (?,?)", [(r["source"], r["ntt_id"]) for r in pc_rows])
+    con.executemany("INSERT INTO advisory_product VALUES (?,?,?,?,?,?,?)", [tuple(r) for r in pc_rows])
+    # 제품 표가 없는 권고는 CVE 로 판단한다 (제품 표가 있는데 PC 제품이 하나도 없으면 서버·장비 권고)
+    con.execute("""INSERT OR IGNORE INTO keep_adv SELECT x.source, x.ntt_id FROM full.advisory_cve x
+                   WHERE x.cve_id IN (SELECT DISTINCT cve_id FROM affected)""")
+    con.execute("""INSERT INTO advisory SELECT a.source, a.ntt_id, a.title, a.date, a.url, '' FROM full.advisory a
+                   JOIN keep_adv k ON k.source=a.source AND k.ntt_id=a.ntt_id""")
+    con.execute("""INSERT INTO cve SELECT id, published, modified, substr(description,1,300), cvss, cvss_version, vector, severity
+                   FROM full.cve WHERE id IN (SELECT id FROM keep_cve)""")
+    con.execute("""INSERT INTO advisory_cve SELECT x.* FROM full.advisory_cve x JOIN keep_adv k
+                   ON k.source=x.source AND k.ntt_id=x.ntt_id WHERE x.cve_id IN (SELECT id FROM keep_cve)""")
+    for table in ("kev", "kev_detail"):
+        con.execute(f"INSERT INTO {table} SELECT * FROM full.{table} WHERE cve_id IN (SELECT id FROM keep_cve)")
+    pc = {r[0] for r in con.execute("SELECT id FROM keep_cve")}
+    for r in con.execute("SELECT * FROM full.intl").fetchall():
+        client = "Windows" in r["title"] and "Windows Server" not in r["title"]
+        if client or pc.intersection(r["cves"].split(",")):
+            con.execute("INSERT INTO intl VALUES (?,?,?,?,?)", tuple(r))
 
 
 def slim_db(source, target):
@@ -53,12 +56,8 @@ def slim_db(source, target):
         con.execute(f"""INSERT INTO affected SELECT * FROM full.affected a WHERE a.target_sw NOT IN ({skip})
                         AND (a.vendor IN ({vendors}) OR EXISTS(SELECT 1 FROM pick p WHERE p.vendor=a.vendor AND p.product=a.product))""",
                     [*sorted(SKIP_TARGETS), *common.VENDORS])
-        con.execute("""INSERT INTO cve SELECT id, published, modified, substr(description,1,300), cvss, cvss_version, vector, severity
-                       FROM full.cve WHERE id IN (SELECT cve_id FROM affected UNION SELECT cve_id FROM full.advisory_cve
-                                                  UNION SELECT cve_id FROM full.kev)""")
-        con.execute("INSERT INTO advisory SELECT source, ntt_id, title, date, url, '' FROM full.advisory")
-        for table in ("advisory_cve", "advisory_product", "kev", "kev_detail", "meta"):
-            con.execute(f"INSERT INTO {table} SELECT * FROM full.{table}")
+        _select_pc(con)
+        con.execute("INSERT INTO meta SELECT * FROM full.meta")
         db.set_meta(con, "edition", "common")
     con.execute("DETACH DATABASE full")
     con.execute("PRAGMA journal_mode=DELETE")
@@ -70,31 +69,13 @@ def slim_db(source, target):
     return info
 
 
-def build(url=""):
-    url = url.strip().rstrip("/")
-    if url and not updater.allowed(url):
-        print("사이트 주소는 https:// 로 시작해야 합니다.")
-        return 1
-    exe = DIST / f"{EXE_NAME}.exe"
-    if importlib.util.find_spec("PyInstaller"):  # 있으면 항상 최신 코드로 다시 만든다
-        build_exe()
-    elif not exe.exists():
-        print("exe를 만들지 못했습니다. 'pip install pyinstaller' 후 다시 실행하세요.")
-        return 1
+def build():
     if not db.DEFAULT_DB.exists():
         print("취약점 DB가 없습니다. 먼저 'python -m vulnscan update'를 실행하세요.")
         return 1
     staging = DIST / "staging"
     info = slim_db(db.DEFAULT_DB, staging / "data" / "vuln.db")
-    tmp = ZIP.with_suffix(".tmp")
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        z.write(exe, exe.name)
-        z.write(staging / "data" / "vuln.db", "data/vuln.db")
-        note = "- 실행할 때 최신 취약점 정보를 자동으로 받습니다.\n" if url else "- 새 정보를 반영하려면 패키지를 다시 받아 주세요.\n"
-        z.writestr("읽어주세요.txt", README_TXT.format(updated=info["db_updated"], update=note).encode("utf-8-sig"))
-        if url:
-            z.writestr(updater.URL_FILE, url + "\n")
-    tmp.replace(ZIP)
+    psexport.write(staging / "data" / "vuln.db", ZIP)
     shutil.rmtree(staging)
     with open(ZIP, "rb") as f:
         sha = hashlib.file_digest(f, "sha256").hexdigest()

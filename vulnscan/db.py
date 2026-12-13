@@ -1,9 +1,8 @@
 import sqlite3
-import sys
 from pathlib import Path
 
-# exe 로 실행하면 exe 가 있는 폴더, 그 외에는 프로젝트 폴더를 기준으로 한다
-ROOT = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
+# 저장소 폴더, 배포 ZIP 에서는 압축을 푼 폴더
+ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = ROOT / "data" / "vuln.db"
 
 SCHEMA = """

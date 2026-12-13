@@ -236,14 +236,6 @@ def program_score(findings):
     return min(100, max(f["score"] for f in findings) + min(5, (len(findings) - 1) // 5))
 
 
-def device_score(program_scores):
-    """가장 위험한 프로그램 + 다른 위험 프로그램 가산(높음 이상 3점, 보통 1점)."""
-    s = sorted((x for x in program_scores if x), reverse=True)
-    if not s:
-        return 0
-    return min(100, s[0] + sum(3 if x >= 70 else 1 if x >= 40 else 0 for x in s[1:]))
-
-
 def _cve_info(con, cve_id):
     c = con.execute("SELECT * FROM cve WHERE id=?", (cve_id,)).fetchone()
     k = con.execute("SELECT * FROM kev WHERE cve_id=?", (cve_id,)).fetchone()
@@ -344,7 +336,7 @@ def scan(con, programs):
             "status": "취약" if findings else "확인 필요" if review else SAFE if matched else UNKNOWN,
         })
     results.sort(key=lambda r: (-r["score"], r["status"] == UNKNOWN, r["name"].lower()))
-    return {"score": device_score([r["score"] for r in results]), "programs": results}
+    return {"programs": results}
 
 
 def _known(con, cands):

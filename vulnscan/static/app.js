@@ -1,7 +1,7 @@
 'use strict';
 // 정적 사이트: 모든 데이터는 data/*.json 에서 읽는다. 외부 문자열은 textContent 로만 넣는다.
 const view = document.getElementById('view');
-const SEV = {CRITICAL: '심각', HIGH: '높음', MEDIUM: '보통', LOW: '낮음', NONE: '미평가'};
+const SEV = {CRITICAL: '긴급', HIGH: '높음', MEDIUM: '보통', LOW: '낮음'};
 const VECTOR = {
   AV: ['공격 경로', {N: '네트워크', A: '인접망', L: '로컬', P: '물리적 접근'}],
   AC: ['공격 복잡도', {L: '낮음', M: '보통', H: '높음'}],
@@ -12,31 +12,27 @@ const VECTOR = {
   A: ['가용성 영향', {N: '없음', L: '낮음', P: '부분', H: '높음'}],
 };
 VECTOR.VC = VECTOR.C; VECTOR.VI = VECTOR.I; VECTOR.VA = VECTOR.A;
-const PAGE = 30;
+const PAGE = 20;
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (k === 'on') for (const [ev, fn] of Object.entries(v)) node.addEventListener(ev, fn);
-    else if (k === 'style') Object.assign(node.style, v);
     else if (v !== false && v != null) node.setAttribute(k, v);
   }
   node.append(...children.flat().filter(c => c != null && c !== false));
   return node;
 }
 const fmt = n => Number(n).toLocaleString('ko-KR');
-const link = (url, text, cls) => String(url || '').startsWith('https://')
-  ? el('a', {href: url, target: '_blank', rel: 'noreferrer', class: cls}, text) : el('span', {}, text);
-const level = (sev, cvss) => {
-  const key = SEV[String(sev).toUpperCase()] ? String(sev).toUpperCase() : 'NONE';
-  return el('span', {class: 'level ' + key}, cvss == null ? SEV[key] : `${SEV[key]} ${Number(cvss).toFixed(1)}`);
-};
-const table = (heads, rows) => el('div', {class: 'scroll'},
-  el('table', {}, el('thead', {}, el('tr', {}, heads.map(h => el('th', {scope: 'col'}, h)))), el('tbody', {}, rows)));
-const tr = cells => el('tr', {}, cells.map(c => el('td', {}, c)));
-const nw = text => el('span', {class: 'nw'}, text);
-const cveButton = id => el('button', {type: 'button', class: 'link nw', on: {click: () => openCve(id).catch(e => alert(e.message))}}, id);
-const loading = text => el('div', {class: 'loading'}, text);
+const md = d => d ? `${Number(d.slice(5, 7))}월 ${Number(d.slice(8, 10))}일` : '';
+const link = (url, text) => String(url || '').startsWith('https://')
+  ? el('a', {href: url, target: '_blank', rel: 'noreferrer'}, text) : el('span', {}, text);
+const sevName = score => score >= 9 ? '긴급' : score >= 7 ? '높음' : score >= 4 ? '보통' : score > 0 ? '낮음' : '평가 전';
+const sev = score => el('span', {class: 'sev s' + sevName(score)}, sevName(score));
+const table = (heads, rows) => el('div', {class: 'scroll'}, el('table', {},
+  el('thead', {}, el('tr', {}, heads.map(([text, cls]) => el('th', {scope: 'col', class: cls}, text)))), el('tbody', {}, rows)));
+const card = (title, more, ...children) => el('section', {class: 'card'},
+  el('div', {class: 'head'}, el('h2', {}, title), more ? el('a', {href: more}, '모두 보기') : null), children);
 
 const cache = new Map();
 function data(path) {
@@ -96,216 +92,270 @@ function evaluate(ver, program) {
   return {found, recommended, note};
 }
 
-// ---------------- 내 PC 점검 (첫 화면은 바로 써 보는 버전 확인창)
+// ---------------- 목록 조각
+const noticeList = items => el('ul', {class: 'list'}, items.map(a =>
+  el('li', {}, link(a.url, a.title), el('time', {datetime: a.date}, md(a.date)))));
+const kevList = items => el('ul', {class: 'list'}, items.map(x =>
+  el('li', {}, el('div', {}, el('a', {href: '#cve/' + x.cve_id}, x.name), el('div', {class: 'muted'}, x.cve_id)),
+    el('time', {datetime: x.date}, md(x.date)))));
+const programTable = items => table([['프로그램'], ['업데이트할 버전'], ['최근 30일 새 취약점', 'hide-s'], ['위험도'], ['다운로드', 'hide-s']], items.map(p => el('tr', {},
+  el('td', {}, el('a', {href: '#p/' + p.file.replace(/\D/g, '')}, el('b', {}, p.name))),
+  el('td', {}, p.fixed ? el('span', {class: 'ver'}, p.fixed + ' 이상') : '최신 버전'),
+  el('td', {class: 'nw hide-s'}, `${fmt(p.new)}건`),
+  el('td', {class: 'nw'}, p.new ? sev(p.max) : el('span', {class: 'muted'}, '새 소식 없음')),
+  el('td', {class: 'nw hide-s'}, p.url ? link(p.url, '받기') : el('span', {class: 'muted'}, '-')))));
+const band = (title, lead, action) => el('section', {class: 'card band'}, el('div', {}, el('h1', {}, title), el('p', {}, lead)), action);
+const columns = (main, side) => el('div', {class: 'columns'}, el('div', {}, main), el('div', {}, side));
+const sideLists = (kr, action) => [card('긴급 권고', '#info/kr', noticeList(kr.slice(0, 5))), card('실제 악용 확인', '#info/kev', kevList(action.slice(0, 4)))];
+
+function paged(items, draw) {
+  const holder = el('div', {});
+  let page = 1;
+  const pages = Math.max(1, Math.ceil(items.length / PAGE));
+  const show = () => holder.replaceChildren(draw(items.slice((page - 1) * PAGE, page * PAGE)), pages > 1 ? el('div', {class: 'pager'},
+    el('button', {type: 'button', disabled: page === 1 ? '' : null, on: {click: () => { page--; show(); }}}, '이전'), `${page} / ${fmt(pages)}쪽`,
+    el('button', {type: 'button', disabled: page === pages ? '' : null, on: {click: () => { page++; show(); }}}, '다음')) : '');
+  show();
+  return holder;
+}
+
+// ---------------- 화면
+const daysBefore = (date, days) => new Date(Date.parse(date) - days * 864e5).toISOString().slice(0, 10);
+
+async function homeView() {
+  const [summary, kr, action, programs] = await Promise.all([data('summary.json'), data('kr.json'), data('action.json'), data('programs.json')]);
+  const week = kr.filter(a => a.date >= daysBefore(summary.stats.updated.slice(0, 10), 7));
+  return [
+    band(week.length ? `이번 주 국내 보안 권고 ${week.length}건` : '이번 주 새 국내 권고는 없습니다',
+      week.length ? `${week[0].title}${week.length > 1 ? ` 외 ${week.length - 1}건` : ''}. 지금 쓰는 프로그램이 해당하는지 점검해 보세요.` : '쓰는 프로그램은 항상 최신 버전으로 유지해 주세요.',
+      el('a', {class: 'btn', href: '#check'}, '내 PC 한번에 점검')),
+    columns(card('새 취약점이 나온 프로그램', '#info/new', el('p', {class: 'muted'}, '최근 30일'), programTable(programs.filter(p => p.new))), sideLists(kr, action)),
+  ];
+}
+
+const STEPS = [
+  ['내려받기', '위의 「점검 도구 내려받기」를 누릅니다.'],
+  ['압축 풀기', '받은 파일을 마우스 오른쪽 단추로 누르고 「압축 풀기」를 고릅니다.'],
+  ['실행하기', '풀린 폴더의 PC-Check.ps1을 마우스 오른쪽 단추로 누르고 「PowerShell에서 실행」을 고릅니다.'],
+  ['결과 보기', 'Y를 입력하고 Enter를 누르면 점검 후 결과 화면이 열립니다.'],
+];
+const AREAS = {'악성코드 방어': '백신이 켜져 있고 최신인지', '네트워크': '방화벽이 켜져 있는지', '계정': '암호, 잠금, 관리자 확인이 안전한지',
+  '업데이트': 'Windows가 최신인지', '앱 실행': '위험한 파일이 쉽게 실행되지 않는지', '원격·공유': '밖에서 접속할 길이 열려 있는지', '기기 보호': '부팅과 디스크가 보호되는지'};
 async function checkView() {
-  const [pkg, index] = await Promise.all([data('package.json'), data('programs.json')]);
-  const download = pkg.ready ? [
-    el('p', {}, el('a', {class: 'btn big', href: 'downloads/PC-Check.zip'}, '점검 도구 내려받기')),
-    el('p', {class: 'muted'}, `Windows 10, 11용 ${fmt(Math.round(pkg.size / 1e6))}MB. 취약점 정보 기준일은 ${pkg.db_updated.slice(0, 10)}입니다.`),
-    el('details', {class: 'muted'}, el('summary', {}, '파일 SHA-256'), el('code', {}, pkg.sha256)),
-  ] : el('p', {}, '점검 도구를 준비하고 있습니다.');
+  const [pkg, checks] = await Promise.all([data('package.json'), data('checks.json')]);
+  const groups = [...new Set(checks.map(c => c.group))];
   return [
-    quickCheck(index),
-    el('div', {class: 'get'},
-      el('div', {}, el('h2', {}, '설치된 프로그램을 한 번에 점검하기'),
-        el('p', {}, '점검 도구는 지금 업데이트할 프로그램과 권장 버전을 알려줍니다. 설치 목록은 PC 밖으로 보내지 않습니다.'), download),
-      el('div', {}, el('h2', {}, '사용 순서'), el('ol', {},
-        el('li', {}, '내려받은 ZIP 파일의 압축을 모두 풉니다.'),
-        el('li', {}, 'PC보안점검.exe를 더블클릭합니다.'),
-        el('li', {}, '"지금 조치하세요" 목록의 프로그램부터 업데이트합니다.')))),
+    band('내 PC를 한번에 점검합니다', '업데이트가 필요한 프로그램과 위험한 Windows 설정을 찾아, 보안 점수와 고치는 방법을 알려드립니다.',
+      pkg.ready ? el('a', {class: 'btn', href: 'downloads/PC-Check.zip'}, '점검 도구 내려받기') : el('span', {class: 'muted'}, '점검 도구를 준비 중입니다.')),
+    el('section', {class: 'card'}, el('h2', {}, '점검 방법'),
+      el('ol', {class: 'flow'}, STEPS.map(([title, text]) => el('li', {}, el('b', {}, title), el('p', {}, text)))),
+      el('p', {class: 'muted'}, 'Windows 10, 11에서 쓸 수 있습니다. 설정은 확인만 하고 바꾸지 않으며, 결과는 내 PC에만 저장됩니다.')),
+    el('div', {class: 'duo'},
+      el('section', {class: 'card'}, el('h2', {}, '설치된 프로그램'),
+        el('ul', {class: 'list'}, ['설치된 프로그램을 모두 찾습니다. 하나씩 고르지 않아도 됩니다.', '보안 문제가 있는 버전인지 확인합니다.',
+          '올려야 할 버전과 받는 곳을 알려줍니다.'].map(t => el('li', {}, t)))),
+      el('section', {class: 'card'}, el('h2', {}, `Windows 보안 설정 ${checks.length}가지`),
+        el('ul', {class: 'list'}, groups.map(g => el('li', {}, el('b', {}, g), el('span', {class: 'muted'}, AREAS[g] || '')))),
+        el('details', {}, el('summary', {}, '항목과 권장 설정 모두 보기'), table([['점검 항목'], ['권장 설정']],
+          checks.map(c => el('tr', {}, el('td', {}, c.name), el('td', {}, c.recommend))))))),
   ];
 }
 
-const pair = (from, to) => el('dl', {class: 'pair'},
-  el('div', {}, el('dt', {}, '지금 버전'), el('dd', {}, from)),
-  el('div', {class: 'to'}, el('dt', {}, '권장 버전'), el('dd', {}, to)));
-
-function quickCheck(index) {
+// ---------------- CVE 검색: 번호, CVSS 점수, 한글 검색어
+const RANGES = [['', '모든 점수'], ['9', '9.0 이상 (긴급)'], ['7', '7.0~8.9 (높음)'], ['4', '4.0~6.9 (보통)'], ['0', '3.9 이하 (낮음)'], ['none', '평가 전']];
+const inRange = (score, range) => !range || (range === 'none' ? score == null : score != null &&
+  (range === '9' ? score >= 9 : range === '7' ? score >= 7 && score < 9 : range === '4' ? score >= 4 && score < 7 : score < 4));
+const found = {q: '', range: '', kev: false};
+let indexed = null;
+// 낱말을 모두 포함해야 한다. 9.8 처럼 쓴 낱말은 CVSS 점수로 본다.
+function matcher(query) {
+  const words = query.toLowerCase().split(/\s+/).filter(w => w && w !== 'cvss');
+  return row => words.every(w => /^(10\.0|\d\.\d)$/.test(w) ? row.cvss != null && row.cvss.toFixed(1) === w : row.text.includes(w));
+}
+async function cveSearch() {
+  const [rows, kr] = await Promise.all([data('search.json'), data('kr.json')]);
+  indexed = indexed || rows.map(([id, date, cvss, , kev, desc, names, hasKr, types, korean]) => ({id, date, cvss, kev, desc, types, hasKr,
+    names: names.replace(/_/g, ' '), text: `${id} ${names.replace(/_/g, ' ')} ${names} ${types} ${korean} ${desc}`.toLowerCase()}));
   const out = el('div', {'aria-live': 'polite'});
-  const name = el('select', {id: 'qc-name', required: ''}, el('option', {value: ''}, '선택하세요'),
-    index.map(p => el('option', {value: p.file}, p.name)));
-  const version = el('input', {id: 'qc-ver', required: '', placeholder: '예: 24.08', autocomplete: 'off', inputmode: 'decimal', pattern: 'v?[0-9].*'});
-  const submit = async e => {
-    e.preventDefault();
-    out.replaceChildren(loading('확인하고 있습니다.'));
-    try {
-      const program = await data(name.value), ver = version.value.trim().replace(/^v/, '');
-      out.replaceChildren(...verdict(program, ver, evaluate(ver, program)));
-    } catch (err) { out.replaceChildren(el('p', {role: 'alert'}, err.message)); }
+  const input = el('input', {class: 'find', type: 'search', autocomplete: 'off', 'aria-label': 'CVE 번호, CVSS 점수, 제품 이름이나 한글 검색어',
+    placeholder: '예: CVE-2026-105519, 9.8, 크롬 원격 코드 실행'});
+  input.value = found.q;
+  const range = el('select', {id: 'range'}, RANGES.map(([v, text]) => el('option', {value: v, selected: v === found.range ? '' : null}, text)));
+  const kev = el('input', {type: 'checkbox'});
+  kev.checked = found.kev;
+  const draw = () => {
+    Object.assign(found, {q: input.value, range: range.value, kev: kev.checked});
+    const q = found.q.trim().toLowerCase(), match = matcher(q);
+    const hits = indexed.filter(r => inRange(r.cvss, found.range) && (!found.kev || r.kev) && match(r));
+    // 국내 권고 가운데는 CVE 번호가 없는 것도 있어 제목으로도 찾는다
+    const notices = q.length < 2 || found.range || found.kev ? [] : kr.filter(a => q.split(/\s+/).every(w => a.title.toLowerCase().includes(w)));
+    out.replaceChildren(...[
+      notices.length ? el('div', {}, el('h3', {}, `국내 권고 ${fmt(notices.length)}건`), noticeList(notices.slice(0, 5))) : null,
+      el('h3', {}, `CVE ${fmt(hits.length)}건`),
+      hits.length ? paged(hits, items => table([['CVE 번호'], ['제품과 유형'], ['CVSS'], ['위험도', 'hide-s'], ['공개일', 'hide-s']], items.map(r => el('tr', {},
+        el('td', {class: 'nw'}, el('a', {href: '#cve/' + r.id}, r.id), r.kev ? el('div', {}, el('span', {class: 'sev s긴급'}, '실제 악용')) : null),
+        el('td', {}, el('div', {}, r.types || '유형 미분류'), el('div', {class: 'muted'}, r.names || r.desc)),
+        el('td', {class: 'nw'}, r.cvss == null ? '-' : r.cvss.toFixed(1)),
+        el('td', {class: 'nw hide-s'}, sev(r.cvss ?? 0)),
+        el('td', {class: 'nw hide-s'}, r.date))))) : el('p', {role: 'status'}, '찾는 취약점이 없습니다. 검색어를 줄이거나 점수 범위를 바꿔 보세요.'),
+    ].filter(Boolean));
   };
-  return el('section', {class: 'panel checker'}, el('h1', {}, '이 버전, 그대로 써도 될까요?'),
-    el('p', {}, '프로그램과 설치된 버전을 넣으면 올려야 할 버전을 알려드립니다.'),
-    el('form', {on: {submit}},
-      el('div', {class: 'field'}, el('label', {for: 'qc-name'}, '프로그램'), name),
-      el('div', {class: 'field'}, el('label', {for: 'qc-ver'}, '설치된 버전'), version),
-      el('button', {type: 'submit'}, '확인하기')),
-    el('p', {class: 'muted'}, '버전은 Windows 설정의 설치된 앱에서 볼 수 있습니다. 입력한 내용은 브라우저 안에서만 비교합니다.'),
-    out);
+  let timer;
+  input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(draw, 200); });
+  range.addEventListener('change', draw);
+  kev.addEventListener('change', draw);
+  draw();
+  return el('section', {class: 'card'}, el('h2', {}, 'CVE 검색'),
+    el('p', {class: 'muted'}, `PC 소프트웨어 관련 취약점 ${fmt(indexed.length)}건. CVE 번호, CVSS 점수, 제품 이름, 한글 검색어로 찾을 수 있습니다.`), input,
+    el('div', {class: 'form filters'}, el('label', {for: 'range'}, 'CVSS 점수'), range, el('label', {class: 'check'}, kev, '실제 악용만')), out);
 }
 
-function verdict(program, ver, r) {
-  if (!r.found.length) {
-    return [el('div', {class: 'verdict ok'}, el('strong', {}, '이 버전에서 알려진 취약점은 없습니다'),
-      el('p', {}, '새 취약점은 계속 공개되니 최신 버전을 유지해 주세요.'))];
+// ---------------- 취약점 정보: 국내 권고 / 새 취약점 / 실제 악용 / CVE 검색
+const TABS = [['kr', '국내 권고'], ['new', '새 취약점'], ['kev', '실제 악용'], ['search', 'CVE 검색']];
+async function infoView(tab) {
+  const now = TABS.some(t => t[0] === tab) ? tab : 'kr';
+  let body;
+  if (now === 'kr') {
+    const kr = await data('kr.json');
+    body = card(`국내 보안 권고 ${fmt(kr.length)}건`, null, el('p', {class: 'muted'}, 'PC에서 쓰는 프로그램에 관한 국내 기관의 안내입니다. 제목을 누르면 원문이 열립니다.'),
+      paged(kr, items => table([['제목'], ['게시일']], items.map(a => el('tr', {},
+        el('td', {}, link(a.url, a.title)), el('td', {class: 'nw'}, a.date))))));
+  } else if (now === 'new') {
+    const programs = await data('programs.json');
+    body = card('새 취약점이 나온 프로그램', null, el('p', {class: 'muted'}, '최근 30일'), programTable(programs.filter(p => p.new)));
+  } else if (now === 'search') {
+    body = await cveSearch();
+  } else {
+    const action = await data('action.json');
+    body = card(`실제 공격에 쓰인 취약점 ${fmt(action.length)}건`, null, el('p', {class: 'muted'}, '이미 공격에 쓰인 것이 확인된 문제입니다. 해당 프로그램은 먼저 업데이트하세요.'),
+      paged(action, items => table([['제품'], ['취약점 번호'], ['확인일']], items.map(x => el('tr', {},
+        el('td', {}, x.name), el('td', {class: 'nw'}, el('a', {href: '#cve/' + x.cve_id}, x.cve_id)), el('td', {class: 'nw'}, x.date))))));
   }
-  const kev = r.found.filter(f => f.kev).length;
-  return [el('div', {class: 'verdict act'}, el('strong', {}, '업데이트가 필요합니다'),
-    pair(ver, r.recommended),
-    el('p', {}, `이 버전에는 취약점 ${fmt(r.found.length)}건이 있습니다.`, kev ? ` 이 중 ${kev}건은 실제 공격에 악용되었습니다.` : ''),
-    r.note ? el('p', {class: 'muted'}, r.note) : null,
-    program.download ? link(program.download, '공식 사이트에서 업데이트 받기', 'btn') : null),
-  el('h2', {}, '위험한 취약점 10건'),
-  table(['CVE', 'CVSS', '해결 버전'], r.found.slice(0, 10).map(f => tr([cveButton(f.id), level(f.severity, f.cvss), f.fixed || '-'])))];
+  return [el('nav', {class: 'tabs', 'aria-label': '취약점 정보 구분'}, TABS.map(([id, text]) =>
+    el('a', {href: '#info/' + id, class: id === now ? 'on' : null, 'aria-current': id === now ? 'page' : null}, text))), body];
 }
 
-// ---------------- 위험 현황
-async function dashboard() {
-  const d = await data('summary.json'), s = d.stats;
-  const figure = (label, value) => el('div', {}, el('dt', {}, label), el('dd', {}, fmt(value)));
-  const max = Math.max(1, ...d.severity.map(x => x.count));
-  const top = Math.max(1, ...d.monthly.map(x => x.count));
-  const list = (rows, withSource) => table(withSource ? ['날짜', '출처', '제목'] : ['날짜', '제목'],
-    rows.map(a => tr([nw(a.date), ...(withSource ? [a.source] : []), link(a.url, a.title)])));
+// ---------------- 프로그램 검색
+let cveRows = null, typed = '';
+async function searchView() {
+  const [programs, kr, action] = await Promise.all([data('programs.json'), data('kr.json'), data('action.json')]);
+  const holder = el('div', {}), more = el('div', {});
+  const box = el('input', {class: 'find', type: 'search', autocomplete: 'off', 'aria-label': '프로그램 이름이나 CVE 번호 검색', placeholder: '프로그램 이름만 입력해도 찾습니다 (예: 크롬, 알집)'});
+  box.value = typed;
+  const draw = async () => {
+    typed = box.value;
+    const q = typed.trim().toLowerCase();
+    const found = programs.filter(p => `${p.name} ${p.alias}`.toLowerCase().includes(q));
+    holder.replaceChildren(found.length ? programTable(found)
+      : el('p', {role: 'status'}, '목록에 없는 프로그램입니다. 「내 PC 점검」으로 확인하세요.'));
+    if (q.length < 2) { more.replaceChildren(); return; }
+    let hits = [
+      ...kr.filter(a => a.title.toLowerCase().includes(q)).map(a => el('li', {}, link(a.url, a.title), el('time', {}, md(a.date)))),
+      ...action.filter(x => `${x.cve_id} ${x.name}`.toLowerCase().includes(q))
+        .map(x => el('li', {}, el('a', {href: '#cve/' + x.cve_id}, `${x.cve_id} ${x.name}`), el('time', {}, '실제 악용'))),
+    ];
+    // CVE 2만여 건은 번호를 찾을 때만 읽는다
+    if (/^(cve|\d{4}-)/.test(q)) {
+      cveRows = cveRows || await data('search.json');
+      if (q !== box.value.trim().toLowerCase()) return;
+      const seen = new Set(action.map(x => x.cve_id));
+      hits = hits.concat(cveRows.filter(r => r[0].toLowerCase().includes(q) && !seen.has(r[0])).map(r =>
+        el('li', {}, el('a', {href: '#cve/' + r[0]}, `${r[0]} ${r[6].replace(/_/g, ' ')}`), el('time', {}, sevName(r[2] ?? 0)))));
+    }
+    more.replaceChildren(hits.length ? card(`권고와 취약점 ${fmt(hits.length)}건`, null,
+      hits.length > 10 ? el('p', {class: 'muted'}, '10건만 보여 줍니다.') : null, el('ul', {class: 'list'}, hits.slice(0, 10))) : '');
+  };
+  const run = () => draw().catch(e => more.replaceChildren(el('p', {role: 'alert'}, e.message)));
+  box.addEventListener('input', run);
+  run();
   return [
-    el('h1', {}, '취약점 위험 현황'), el('p', {class: 'muted'}, `${s.updated} 갱신`),
-    el('h2', {}, '지금 공격에 쓰이고 있는 취약점'),
-    table(['추가일', 'CVE', 'CVSS', '내용(원문)'], d.kev.map(k => tr([nw(k.date_added), k.searchable ? cveButton(k.cve_id) : nw(k.cve_id), level(k.severity, k.cvss), k.name]))),
-    el('h2', {}, '국내 최신 권고'), list(d.kr),
-    el('h2', {}, '국외 최신 권고'), list(d.intl, true),
-    el('h2', {}, 'PC 소프트웨어 취약점 통계'),
-    el('dl', {class: 'figures'}, figure('CVE', s.cve), figure('실제 악용', s.kev), figure('국내 권고', s.advisory), figure('국외 권고', s.intl)),
-    el('h2', {}, 'CVSS 심각도 분포'),
-    d.severity.map(x => el('div', {class: 'bar'}, el('span', {}, SEV[x.name]),
-      el('span', {}, el('i', {style: {width: (x.count / max * 100) + '%'}})), el('span', {}, fmt(x.count)))),
-    el('h2', {}, '최근 12개월 CVE 등록 추이'),
-    el('div', {class: 'cols', role: 'img', 'aria-label': d.monthly.map(x => `${x.month} ${x.count}건`).join(', ')},
-      d.monthly.map(x => el('div', {title: `${x.month}: ${fmt(x.count)}건`}, el('i', {style: {height: (x.count / top * 100) + '%'}})))),
-    el('div', {class: 'axis'}, d.monthly.map(x => el('span', {}, Number(x.month.slice(5)) + '월'))),
+    band('내 PC 프로그램을 한번에 확인하세요', '하나씩 고를 필요 없이 설치된 프로그램 전체를 점검합니다.', el('a', {class: 'btn', href: '#check'}, '내 PC 한번에 점검')),
+    columns([el('section', {class: 'card'}, box, holder), more], sideLists(kr, action)),
   ];
 }
 
-// ---------------- 목록 공통: 페이지 나누기
-function paged(rows, state, draw, empty, target) {
-  const pages = Math.max(1, Math.ceil(rows.length / PAGE));
-  state.page = Math.min(state.page, pages);
-  const move = step => () => { state.page += step; paged(rows, state, draw, empty, target); };
-  target.replaceChildren(...(rows.length ? [draw(rows.slice((state.page - 1) * PAGE, state.page * PAGE)),
-    el('div', {class: 'pager'}, el('button', {type: 'button', class: 'plain', disabled: state.page === 1, on: {click: move(-1)}}, '이전'),
-      `${state.page} / ${fmt(pages)}쪽`,
-      el('button', {type: 'button', class: 'plain', disabled: state.page === pages, on: {click: move(1)}}, '다음'))]
-    : [el('p', {}, empty)]));
-}
-
-// ---------------- CVE 검색   search.json 행: [id, 공개일, cvss, severity, kev, 설명, 제품들]
-const filter = {q: '', severity: '', kev: false, page: 1};
-async function cveView() {
-  const result = el('div', {'aria-live': 'polite'}, loading('CVE 목록을 불러오고 있습니다.'));
-  const q = el('input', {id: 'cve-q', type: 'search', placeholder: '예: CVE-2025-8088, chrome, winrar', value: filter.q});
-  const sev = el('select', {id: 'cve-sev'}, el('option', {value: ''}, '전체'),
-    ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].map(k => el('option', {value: k}, SEV[k])));
-  sev.value = filter.severity;
-  const kev = el('input', {type: 'checkbox'});
-  kev.checked = filter.kev;
-  const load = async () => {
-    const all = await data('search.json');
-    const needle = filter.q.trim().toLowerCase().replace(/\s+/g, ' ');
-    const rows = all.filter(r => (!filter.severity || r[3] === filter.severity) && (!filter.kev || r[4])
-      && (!needle || (r[0] + ' ' + r[6] + ' ' + r[5]).toLowerCase().includes(needle) || r[6].includes(needle.replace(/ /g, '_'))));
-    paged(rows, filter, items => table(['CVE', '공개일', 'CVSS', '설명(원문)'], items.map(r => tr([
-      el('span', {}, cveButton(r[0]), r[4] ? el('div', {}, el('span', {class: 'level act'}, '실제 악용')) : null),
-      nw(r[1]), level(r[3], r[2]), r[5]]))), '조건에 맞는 CVE가 없습니다. 검색어를 줄여 보세요.', result);
-  };
-  const form = el('form', {on: {submit: e => {
+async function programView(id) {
+  const index = await data('programs.json');
+  const info = index.find(p => p.file === `check/${id}.json`);
+  if (!info) return missing();
+  const program = await data(info.file);
+  const out = el('div', {'aria-live': 'polite'});
+  const input = el('input', {id: 'ver', required: '', pattern: 'v?[0-9].*', inputmode: 'decimal', autocomplete: 'off', placeholder: '예: 24.08'});
+  const submit = e => {
     e.preventDefault();
-    Object.assign(filter, {q: q.value, severity: sev.value, kev: kev.checked, page: 1});
-    load().catch(showError);
-  }}},
-    el('div', {class: 'field'}, el('label', {for: 'cve-q'}, 'CVE 번호, 제품명 또는 단어'), q),
-    el('div', {}, el('label', {for: 'cve-sev'}, '심각도'), sev),
-    el('label', {class: 'check'}, kev, '실제 악용만'), el('button', {type: 'submit'}, '검색'));
-  load().catch(showError);
-  return [el('h1', {}, 'CVE 검색'), el('p', {class: 'muted'}, 'PC에서 흔히 쓰는 소프트웨어의 CVE를 모았습니다.'), form, result];
-}
-
-function range([exact, si, se, ei, ee]) {
-  const parts = [si && `${si} 이상`, se && `${se} 초과`, ei && `${ei} 이하`, ee && `${ee} 미만`].filter(Boolean);
-  return parts.length ? parts.join(' ') : exact === '*' ? '전체 또는 미지정' : exact;
-}
-
-async function openCve(id) {
-  const [, year, number] = id.match(/^CVE-(\d{4})-(\d+)$/) || [];
-  if (!year) return;
-  const c = (await data(`cve/${year}-${Math.floor(Number(number) / 1000)}.json`))[id];
-  if (!c) throw new Error('이 CVE의 상세 정보는 사이트에 없습니다.');
-  const metrics = String(c.vector || '').split('/').map(p => p.split(':')).filter(([k, v]) => VECTOR[k] && VECTOR[k][1][v])
-    .map(([k, v]) => tr([VECTOR[k][0], VECTOR[k][1][v]]));
-  const refs = rows => table(['날짜', '권고'], rows.map(a => tr([nw(a.date), link(a.url, a.title)])));
-  const dialog = el('dialog', {'aria-label': id},
-    el('button', {type: 'button', class: 'plain close', on: {click: () => dialog.close()}}, '닫기'),
-    el('h1', {}, id), el('div', {}, level(c.severity, c.cvss), c.kev ? [' ', el('span', {class: 'level act'}, '실제 악용')] : null),
-    el('h2', {}, '해결 방법'),
-    el('p', {}, c.affected.some(r => r[6]) ? '아래 영향 제품의 "미만" 버전 이상으로 업데이트하세요.' : '공급사의 보안 공지를 확인하고 최신 버전으로 업데이트하세요.'),
-    c.kev && c.kev.action ? el('p', {}, `CISA 필수 조치(원문): ${c.kev.action}`) : null,
-    el('p', {}, link('https://nvd.nist.gov/vuln/detail/' + id, 'NVD 원문과 공급사 참고 링크')),
-    c.kr_products.length ? [el('h2', {}, '국내 권고의 영향 제품'), table(['제품', '영향 버전', '해결 버전'], c.kr_products.map(p => tr(p)))] : null,
-    c.kr.length ? [el('h2', {}, '국내 권고'), refs(c.kr)] : null,
-    c.intl.length ? [el('h2', {}, '국외 권고'), refs(c.intl)] : null,
-    el('h2', {}, '내용(원문)'), el('p', {}, c.description),
-    el('h2', {}, 'CVSS 평가'),
-    metrics.length ? table(['항목', '값'], metrics) : el('p', {}, '아직 평가되지 않았습니다.'),
-    c.affected.length ? [el('h2', {}, '영향받는 제품'), table(['벤더', '제품', '영향 버전'],
-      c.affected.map(([vendor, product, ...r]) => tr([vendor, product, range(r)])))] : null);
-  dialog.addEventListener('close', () => dialog.remove());
-  document.body.append(dialog);
-  dialog.showModal();
-}
-
-// ---------------- 해결 권고
-const adv = {scope: 'kr', q: '', page: 1};
-async function advisoryView() {
-  const result = el('div', {'aria-live': 'polite'});
-  const q = el('input', {id: 'adv-q', type: 'search', placeholder: '제품명, 제목 또는 CVE 번호', value: adv.q});
-  const load = async () => {
-    result.replaceChildren(loading('불러오고 있습니다.'));
-    const rows = await data(adv.scope + '.json'), needle = adv.q.trim().toLowerCase();
-    const hits = rows.filter(a => !needle || Object.values(a).join(' ').toLowerCase().includes(needle));
-    const draw = adv.scope === 'action'
-      ? items => table(['등록일', '취약점', '해야 할 조치(원문)'], items.map(a => tr([nw(a.date), el('span', {}, nw(a.cve_id), el('div', {}, a.title)), a.action || '-'])))
-      : items => table(['날짜', '출처', '제목'], items.map(a => tr([nw(a.date), nw(a.source), link(a.url, a.title)])));
-    paged(hits, adv, draw, '결과가 없습니다. 검색어를 바꿔 보세요.', result);
+    const ver = input.value.trim().replace(/^v/, ''), r = evaluate(ver, program);
+    if (!r.found.length) {
+      out.replaceChildren(el('div', {class: 'verdict ok'}, el('h3', {}, `${ver} 버전에는 알려진 취약점이 없습니다`),
+        el('p', {}, '새 취약점은 계속 공개되니 최신 버전을 유지해 주세요.')));
+      return;
+    }
+    const kev = r.found.filter(f => f.kev).length;
+    out.replaceChildren(el('div', {class: 'verdict'}, el('h3', {}, '업데이트가 필요합니다'),
+      el('p', {}, `취약점 ${fmt(r.found.length)}건이 있습니다.`, kev ? ` 이 중 ${kev}건은 실제 공격에 쓰였습니다.` : ''),
+      el('p', {}, '업데이트할 버전 ', el('span', {class: 'ver'}, r.recommended)), r.note ? el('p', {}, r.note) : null),
+    table([['취약점 번호'], ['위험도'], ['해결 버전']], r.found.slice(0, 10).map(f => el('tr', {},
+      el('td', {class: 'nw'}, el('a', {href: '#cve/' + f.id}, f.id)), el('td', {}, sev(f.cvss ?? 0)), el('td', {}, f.fixed || '-')))));
   };
-  const tabs = el('div', {class: 'tabs', role: 'group', 'aria-label': '권고 종류'},
-    [['kr', '국내 권고'], ['intl', '국외 권고'], ['action', '악용 취약점 조치']].map(([key, name]) =>
-      el('button', {type: 'button', 'aria-pressed': String(adv.scope === key), on: {click: e => {
-        adv.scope = key; adv.page = 1;
-        for (const b of tabs.children) b.setAttribute('aria-pressed', String(b === e.currentTarget));
-        load().catch(showError);
-      }}}, name)));
-  const form = el('form', {on: {submit: e => { e.preventDefault(); adv.q = q.value; adv.page = 1; load().catch(showError); }}},
-    el('div', {class: 'field'}, el('label', {for: 'adv-q'}, '검색어'), q), el('button', {type: 'submit'}, '검색'));
-  load().catch(showError);
-  return [el('h1', {}, '해결 권고'), tabs, form, result];
+  return [
+    el('section', {class: 'card'}, el('h1', {}, info.name),
+      el('p', {}, info.fixed ? ['업데이트할 버전 ', el('span', {class: 'ver'}, info.fixed + ' 이상')] : '최신 버전으로 유지하세요.'),
+      el('p', {class: 'muted'}, `최근 1년 취약점 ${fmt(info.year)}건, 그중 실제 악용 ${fmt(info.kev)}건`),
+      info.url ? el('p', {}, link(info.url, '공식 사이트에서 받기')) : null),
+    el('section', {class: 'card'}, el('h2', {}, '지금 쓰는 버전 확인'),
+      el('form', {class: 'form', on: {submit}}, el('label', {for: 'ver'}, '설치된 버전'), input, el('button', {class: 'btn', type: 'submit'}, '확인하기')),
+      el('p', {class: 'muted'}, '버전은 Windows 설정의 「설치된 앱」에서 볼 수 있습니다. 입력한 내용은 브라우저 밖으로 보내지 않습니다.'), out),
+  ];
 }
 
-// ---------------- 화면 전환
-const routes = {check: checkView, dashboard, advisory: advisoryView, cve: cveView};
-function showError(e) {
-  view.replaceChildren(el('h1', {}, '불러오지 못했습니다'), el('p', {role: 'alert'}, e.message),
-    el('button', {type: 'button', on: {click: render}}, '다시 시도'));
+function vectorRows(vector) {
+  return String(vector || '').split('/').flatMap(part => {
+    const [k, v] = part.split(':'), item = VECTOR[k];
+    return item && item[1][v] ? [el('dt', {}, item[0]), el('dd', {}, item[1][v])] : [];
+  });
 }
-async function render() {
-  const hash = location.hash.slice(1);
-  if (hash === 'view') return view.focus();
-  for (const d of document.querySelectorAll('dialog')) d.close();
-  const name = Object.hasOwn(routes, hash) ? hash : 'check';
-  for (const a of document.querySelectorAll('nav a')) {
-    if (a.hash === '#' + name) a.setAttribute('aria-current', 'page');
-    else a.removeAttribute('aria-current');
-  }
-  view.replaceChildren(loading('불러오고 있습니다.'));
-  try {
-    view.replaceChildren(...[await routes[name]()].flat());
-  } catch (e) { showError(e); }
+
+async function cveView(id) {
+  const m = /^CVE-(\d{4})-(\d+)$/.exec(id);
+  if (!m) return missing();
+  const items = await data(`cve/${m[1]}-${Math.floor(Number(m[2]) / 1000)}.json`).catch(() => ({}));
+  const c = items[id];
+  if (!c) return [el('section', {class: 'card'}, el('h1', {}, id), el('p', {}, '이 사이트의 PC 소프트웨어 목록에 없는 취약점입니다. ', link('https://nvd.nist.gov/vuln/detail/' + id, 'NVD에서 확인하기')))];
+  const names = [...new Set(c.affected.map(r => `${r[0]} ${r[1]}`.replace(/_/g, ' ')))].slice(0, 8);
+  return [
+    el('section', {class: 'card'}, el('h1', {}, id),
+      el('p', {}, sev(c.cvss ?? 0), c.cvss == null ? ' 아직 평가 전입니다' : ` 위험 점수 ${Number(c.cvss).toFixed(1)} (10점 만점)`),
+      c.kev ? el('div', {class: 'verdict'}, el('h3', {}, '실제 공격에 쓰였습니다'), el('p', {}, '바로 업데이트하세요.')) : null,
+      el('dl', {}, c.types.length ? [el('dt', {}, '유형'), el('dd', {}, c.types.join(', '))] : null,
+        names.length ? [el('dt', {}, '영향받는 소프트웨어'), el('dd', {}, names.join(', '))] : null),
+      el('p', {class: 'muted'}, '설명 (영문)'), el('p', {lang: 'en'}, c.description),
+      vectorRows(c.vector).length ? el('details', {}, el('summary', {}, '공격 조건 자세히'), el('dl', {}, vectorRows(c.vector))) : null,
+      el('p', {}, link('https://nvd.nist.gov/vuln/detail/' + id, 'NVD에서 원문 보기'))),
+    c.kr.length || c.kr_products.length ? el('section', {class: 'card'}, el('h2', {}, '국내 안내'),
+      c.kr_products.length ? table([['제품'], ['영향받는 버전'], ['해결 버전']], c.kr_products.map(r => el('tr', {}, r.map(x => el('td', {}, x || '-'))))) : null,
+      noticeList(c.kr)) : null,
+    c.intl.length ? el('section', {class: 'card'}, el('h2', {}, '국외 안내'), noticeList(c.intl)) : null,
+  ];
 }
-window.addEventListener('hashchange', render);
-render();
+
+const missing = () => [el('section', {class: 'card'}, el('h1', {}, '찾는 화면이 없습니다'), el('p', {}, el('a', {href: '#'}, '오늘의 현황으로 가기')))];
+
+// ---------------- 길 찾기
+const VIEWS = {'': homeView, check: checkView, info: infoView, search: searchView, p: programView, cve: cveView};
+const PARENT = {'': 'home', p: 'search', cve: 'info'};
+document.querySelector('.skip').addEventListener('click', e => { e.preventDefault(); view.focus(); });
+let turn = 0;
+async function route() {
+  const mine = ++turn;
+  const [name = '', arg] = location.hash.slice(1).split('/');
+  for (const a of document.querySelectorAll('[data-nav]')) a.classList.toggle('on', a.dataset.nav === (PARENT[name] || name));
+  let content;
+  try { content = await (Object.hasOwn(VIEWS, name) ? VIEWS[name](arg) : missing()); }
+  catch (e) { content = [el('section', {class: 'card', role: 'alert'}, e.message)]; }
+  if (mine !== turn) return;
+  view.replaceChildren(...content.filter(Boolean));
+  window.scrollTo(0, 0);
+}
+window.addEventListener('hashchange', route);
+
+data('summary.json').then(s => { document.getElementById('asof').append(`${s.stats.updated.slice(0, 10)} 기준`); }).catch(() => {});
+route();

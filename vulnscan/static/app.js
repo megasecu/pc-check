@@ -127,8 +127,7 @@ async function homeView() {
   const week = kr.filter(a => a.date >= daysBefore(summary.stats.updated.slice(0, 10), 7));
   return [
     band(week.length ? `이번 주 국내 보안 권고 ${week.length}건` : '이번 주 새 국내 권고는 없습니다',
-      week.length ? `${week[0].title}${week.length > 1 ? ` 외 ${week.length - 1}건` : ''}. 지금 쓰는 프로그램이 해당하는지 점검해 보세요.` : '쓰는 프로그램은 항상 최신 버전으로 유지해 주세요.',
-      el('a', {class: 'btn', href: '#check'}, '내 PC 한번에 점검')),
+      week.length ? `${week[0].title}${week.length > 1 ? ` 외 ${week.length - 1}건` : ''}.` : '쓰는 프로그램은 항상 최신 버전으로 유지해 주세요.'),
     columns(card('새 취약점이 나온 프로그램', '#info/new', el('p', {class: 'muted'}, '최근 30일'), programTable(programs.filter(p => p.new))), sideLists(kr, action)),
   ];
 }
@@ -269,7 +268,7 @@ async function searchView() {
   box.addEventListener('input', run);
   run();
   return [
-    band('내 PC 프로그램을 한번에 확인하세요', '하나씩 고를 필요 없이 설치된 프로그램 전체를 점검합니다.', el('a', {class: 'btn', href: '#check'}, '내 PC 한번에 점검')),
+    el('h1', {}, '프로그램 검색'),
     columns([el('section', {class: 'card'}, box, holder), more], sideLists(kr, action)),
   ];
 }

@@ -197,15 +197,30 @@ def update_feed(con, name, log=print, cache=None):
     return True
 
 
-def update_nvd(con, years=None, log=print):
-    now = dt.date.today().year
-    years = sorted(years or range(2002, now + 1))
-    for y in years:
-        update_feed(con, y, log)
-    update_feed(con, "modified", log)
-    done = {int(x) for x in (db.get_meta(con, "nvd_years", "") or "").split(",") if x}
+def _mark(con, key, add=(), remove=()):
+    """meta 의 쉼표 목록(연도 등)에 넣고 뺀다."""
+    items = {x for x in (db.get_meta(con, key, "") or "").split(",") if x}
+    items = (items | {str(x) for x in add}) - {str(x) for x in remove}
     with con:
-        db.set_meta(con, "nvd_years", ",".join(map(str, sorted(done | set(years)))))
+        db.set_meta(con, key, ",".join(sorted(items)))
+
+
+def update_nvd(con, years=None, log=print):
+    """연도 파일을 하나씩 받아 그때그때 저장한다. 중간에 끊겨도 받은 연도는 남고, 다시 실행하면 나머지만 받는다."""
+    years = sorted(years or range(2002, dt.date.today().year + 1))
+    failed = []
+    for name in [*years, "modified"]:
+        try:
+            update_feed(con, name, log)
+        except Exception as e:  # 한 해가 실패해도 나머지 연도는 받는다
+            failed.append(name)
+            _mark(con, "nvd_failed_years", add=[name])
+            log(f"  NVD {name}: 실패: {e}")
+            continue
+        _mark(con, "nvd_years", add=[] if name == "modified" else [name])
+        _mark(con, "nvd_failed_years", remove=[name])
+    if failed:
+        raise RuntimeError(f"받지 못한 파일: {', '.join(map(str, failed))}")
 
 
 def update_kev(con, log=print):
@@ -432,21 +447,24 @@ def update_intl(con, log=print):
         raise RuntimeError(", ".join(errors))
 
 
-def update_all(con, years=None, kisa_pages=30, log=print):
-    """소스별로 실패를 분리한다. 실패한 소스 이름 목록을 돌려준다."""
+def update_all(con, years=None, kisa_pages=30, log=print, only=None):
+    """소스별로 실패를 분리한다. 실패한 소스 이름 목록을 돌려준다. only: 'nvd' 또는 'other' 만 나눠서 수집."""
     failed = []
-    for name, job in (("NVD", lambda: update_nvd(con, years, log)),
-                      ("CISA KEV", lambda: update_kev(con, log)),
-                      ("KISA", lambda: update_kisa(con, kisa_pages, log)),
-                      (VUL_SOURCE, lambda: update_kisa_vul(con, kisa_pages, log)),
-                      ("국외 권고", lambda: update_intl(con, log))):
+    jobs = [("NVD", lambda: update_nvd(con, years, log)),
+            ("CISA KEV", lambda: update_kev(con, log)),
+            ("KISA", lambda: update_kisa(con, kisa_pages, log)),
+            (VUL_SOURCE, lambda: update_kisa_vul(con, kisa_pages, log)),
+            ("국외 권고", lambda: update_intl(con, log))]
+    if only:
+        jobs = [j for j in jobs if (j[0] == "NVD") == (only == "nvd")]
+    for name, job in jobs:
         log(f"[{name}] 수집 시작")
         try:
             job()
         except Exception as e:  # 한 곳이 막혀도 나머지는 계속
             failed.append(name)
             log(f"  실패: {e}")
-    if len(failed) < 5:
+    if len(failed) < len(jobs):
         with con:
             db.set_meta(con, "updated", dt.datetime.now().strftime("%Y-%m-%d %H:%M"))
             db.set_meta(con, "failed_sources", ", ".join(failed))

@@ -1,12 +1,14 @@
 import argparse
+import datetime as dt
 import sys
 
 from . import check, collect, db
 
 
 def parse_years(text):
-    a, _, b = text.partition("-")
-    return list(range(int(a), int(b or a) + 1))
+    """'2024', '2002-2010', '2023-'(올해까지)."""
+    a, dash, b = text.partition("-")
+    return list(range(int(a), (int(b) if b else dt.date.today().year if dash else int(a)) + 1))
 
 
 def main():
@@ -17,6 +19,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd")
     up = sub.add_parser("update", help="취약점 DB 수집·갱신")
     up.add_argument("--years", type=parse_years, help="예: 2020-2026 (기본: 2002년~올해)")
+    up.add_argument("--only", choices=["nvd", "other"], help="나눠 받기: NVD 만 또는 나머지 출처만")
     up.add_argument("--kisa-pages", type=int, default=30, help="보호나라 보안공지 쪽 수 (쪽당 10건)")
     sub.add_parser("scan", help="이 PC를 점검하고 리포트 만들기")
     sub.add_parser("stats", help="DB 현황")
@@ -40,7 +43,7 @@ def main():
         return package.build()
     con = db.connect()
     if args.cmd == "update":
-        return 1 if collect.update_all(con, args.years, args.kisa_pages) else 0
+        return 1 if collect.update_all(con, args.years, args.kisa_pages, only=args.only) else 0
     print(db.stats(con))
     return 0
 

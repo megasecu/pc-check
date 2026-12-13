@@ -28,6 +28,12 @@ Python 3.11 이상이 필요합니다. 추가 패키지는 없습니다.
 python -m vulnscan update
 ```
 
+연도 파일을 하나씩 받아 저장하므로, 중간에 끊기면 다시 실행해 이어받습니다. 나눠 받을 수도 있습니다. 2002년부터 올해까지 모두 모이기 전에는 사이트를 만들지 않습니다.
+
+```powershell
+python -m vulnscan update --only nvd --years 2002-2010
+```
+
 ```powershell
 python -m vulnscan site
 ```

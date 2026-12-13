@@ -1,10 +1,10 @@
 <#
   PC 보안 점검
-  설치된 프로그램을 data 폴더의 취약점 정보와 대조하고, Windows 보안 설정을 확인해 HTML 보고서를 만든다.
+  설치된 프로그램을 취약점 자료(vulndb.dat)와 대조하고, Windows 보안 설정을 확인해 HTML 보고서를 만든다.
   레지스트리는 읽기만 하고, 인터넷에 접속하지 않는다. 판정 규칙은 vulnscan/match.py 와 같다.
 #>
 param(
-    [string]$DataDir,
+    [string]$DbFile,          # 취약점 자료 묶음
     [string]$OutDir,
     [string]$ProgramsJson,   # 다른 PC의 설치 목록(JSON)을 점검할 때
     [switch]$NoOpen,
@@ -14,13 +14,21 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-if (-not $DataDir) { $DataDir = Join-Path $here 'data' }
-if (-not $OutDir) { $OutDir = Join-Path $here 'reports' }
+if (-not $DbFile) { $DbFile = Join-Path $here 'vulndb.dat' }
+if (-not $OutDir) { $OutDir = Join-Path (Split-Path -Parent $here) '점검 결과' }   # 실행 파일 옆에 모은다
 
 Add-Type -AssemblyName System.Web.Extensions
 $json = New-Object System.Web.Script.Serialization.JavaScriptSerializer
 $json.MaxJsonLength = [int]::MaxValue
 function Read-Json($path) { $json.DeserializeObject([IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)) }
+# 취약점 자료는 파일 하나(압축 묶음)에 담겨 있고, 설치된 프로그램에 해당하는 것만 꺼내 읽는다
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$script:db = $null
+function Read-DbJson($name) {
+    if (-not $script:db) { $script:db = [IO.Compression.ZipFile]::OpenRead($DbFile) }
+    $reader = New-Object IO.StreamReader($script:db.GetEntry($name).Open(), [Text.Encoding]::UTF8)
+    try { $json.DeserializeObject($reader.ReadToEnd()) } finally { $reader.Dispose() }
+}
 
 . (Join-Path $here 'security.ps1')
 
@@ -232,7 +240,7 @@ function Invoke-Scan($programs) {
             if (-not $file) { continue }
             $known = $true
             if (-not $ver) { continue }
-            $data = Read-Json (Join-Path $DataDir $file)
+            $data = Read-DbJson $file
             $groups = [ordered]@{}
             foreach ($row in $data.rows) {
                 if (-not $groups.Contains($row[0])) { $groups[$row[0]] = New-Object System.Collections.ArrayList }
@@ -500,8 +508,8 @@ Write-Host ' PC 보안 점검'
 Write-Host '=============================================='
 Write-Host '설치된 프로그램의 취약점과 Windows 보안 설정을 확인합니다.'
 Write-Host '설정은 읽기만 하고 바꾸지 않으며, 결과를 PC 밖으로 보내지 않습니다.'
-if (-not (Test-Path (Join-Path $DataDir 'index.json'))) {
-    Write-Host 'data 폴더가 없습니다. 압축 파일을 모두 풀고, 풀린 폴더에서 다시 실행해 주세요.'
+if (-not (Test-Path -LiteralPath $DbFile)) {
+    Write-Host '취약점 자료 파일이 없습니다. 압축 파일을 모두 풀고, 풀린 폴더에서 다시 실행해 주세요.'
     Wait-Exit
     exit 1
 }
@@ -513,7 +521,7 @@ if (-not $Yes -and (Read-Host '점검을 시작하겠습니까? (Y 입력 후 En
     Wait-Exit
     exit 0
 }
-$index = Read-Json (Join-Path $DataDir 'index.json')
+$index = Read-DbJson 'index.json'
 $byProduct = @{}
 foreach ($pair in $index.products.Keys) {
     $p = $pair.Split(':', 2)

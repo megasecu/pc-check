@@ -145,10 +145,10 @@ class Scripts(Pipeline):
     @unittest.skipUnless(shutil.which("powershell"), "Windows PowerShell 필요")
     def test_powershell_same_result_as_python(self):
         folder = self.unpack()
-        self.assertTrue((folder / "s" / "PC-Check.ps1").read_bytes().startswith(b"\xef\xbb\xbf"))
+        self.assertTrue((folder / "s" / "app" / "PC-Check.ps1").read_bytes().startswith(b"\xef\xbb\xbf"))
         (folder / "p.json").write_text(json.dumps(self.PROGRAMS), encoding="utf-8")
         (folder / "sec.json").write_text(json.dumps(SECURITY), encoding="utf-8")
-        run = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(folder / "s" / "PC-Check.ps1"),
+        run = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(folder / "s" / "app" / "PC-Check.ps1"),
                               "-Yes", "-NoOpen", "-ProgramsJson", str(folder / "p.json"), "-SecurityJson", str(folder / "sec.json"),
                               "-OutDir", str(folder / "out"), "-JsonOut", str(folder / "got.json")], capture_output=True, timeout=120)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -165,22 +165,33 @@ class Scripts(Pipeline):
 
     def test_zip_needs_only_powershell(self):
         folder = self.unpack()
-        extensions = {p.suffix for p in (folder / "s").rglob("*") if p.is_file()}
-        self.assertEqual(extensions, {".ps1", ".json", ".txt"})
+        files = {p.relative_to(folder / "s").as_posix() for p in (folder / "s").rglob("*") if p.is_file()}
+        self.assertEqual(files, {"점검 시작.cmd", "app/PC-Check.ps1", "app/vulndb.dat"})
+        self.assertNotIn("security.ps1'", (folder / "s" / "app" / "PC-Check.ps1").read_text(encoding="utf-8-sig"))
+
+    @unittest.skipUnless(shutil.which("powershell"), "Windows PowerShell 필요")
+    def test_launcher_works_under_the_default_policy(self):
+        folder = self.unpack()
+        env = {k: v for k, v in os.environ.items() if k.upper() != "PSEXECUTIONPOLICYPREFERENCE"}
+        (folder / "p.json").write_text(json.dumps(self.PROGRAMS), encoding="utf-8")
+        run = subprocess.run(["cmd", "/c", str(folder / "s" / "점검 시작.cmd"), "-Yes", "-NoOpen",
+                              "-ProgramsJson", str(folder / "p.json")], capture_output=True, env=env, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(len(list((folder / "s" / "점검 결과").glob("*.html"))), 2)
 
     @unittest.skipUnless(shutil.which("powershell"), "Windows PowerShell 필요")
     def test_script_asks_before_checking(self):
         folder = self.unpack()
         run = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
-                              "[Console]::OutputEncoding=[Text.Encoding]::UTF8; & .\\PC-Check.ps1 -NoOpen"],
+                              "[Console]::OutputEncoding=[Text.Encoding]::UTF8; & .\\app\\PC-Check.ps1 -NoOpen"],
                              input="n\n\n", capture_output=True, encoding="utf-8", errors="replace", cwd=folder / "s", timeout=120)
         self.assertEqual(run.returncode, 0, run.stderr)
         for text in ("결과 저장 위치", "점검을 시작하지 않았습니다"):
             self.assertIn(text, run.stdout)
-        script = (folder / "s" / "PC-Check.ps1").read_text(encoding="utf-8-sig")  # Read-Host 의 질문은 파이프로 잡히지 않는다
+        script = (folder / "s" / "app" / "PC-Check.ps1").read_text(encoding="utf-8-sig")  # Read-Host 의 질문은 파이프로 잡히지 않는다
         self.assertIn("Read-Host '점검을 시작하겠습니까?", script)
         self.assertIn("Enter 키를 누르면 종료합니다", script)
-        self.assertFalse((folder / "s" / "reports").exists() and list((folder / "s" / "reports").iterdir()))
+        self.assertFalse((folder / "s" / "점검 결과").exists() and list((folder / "s" / "점검 결과").iterdir()))
 
     def test_python_report_shows_settings(self):
         self.con.commit()

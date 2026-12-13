@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'">
+  <meta name="referrer" content="no-referrer">
+  <title>PC 보안 점검</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <a class="skip" href="#view">본문으로 바로 가기</a>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="#check">PC 보안 점검</a>
+      <nav aria-label="주 메뉴">
+        <a href="#check">내 PC 점검</a>
+        <a href="#dashboard">위험 현황</a>
+        <a href="#advisory">해결 권고</a>
+        <a href="#cve">CVE 검색</a>
+      </nav>
+    </div>
+  </header>
+  <main id="view" class="wrap" tabindex="-1">
+    <noscript>이 사이트는 JavaScript를 켜야 볼 수 있습니다. 점검 도구는 <a href="downloads/PC-Check.zip">여기에서 내려받을</a> 수 있습니다.</noscript>
+  </main>
+  <footer class="wrap">
+    출처: NVD, CISA KEV, KISA 보호나라, Microsoft Security Response Center, CERT/CC.
+    This product uses data from the NVD API but is not endorsed or certified by the NVD.
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>

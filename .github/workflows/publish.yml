@@ -1,0 +1,45 @@
+# 매일 취약점 정보를 모아 exe·DB·웹사이트를 만들고 GitHub Pages 에 올린다.
+# 사용 전: 저장소 Settings > Pages > Source 를 "GitHub Actions" 로 지정.
+name: publish
+on:
+  schedule:
+    - cron: "0 20 * * *"   # 매일 05:00 (한국 시간)
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+jobs:
+  publish:
+    runs-on: windows-latest   # exe 를 만들어야 해서 Windows
+    timeout-minutes: 60
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyinstaller
+      - uses: actions/cache@v4
+        with:
+          path: data/vuln.db
+          key: vulndb-${{ github.run_id }}
+          restore-keys: vulndb-
+      - run: python -m unittest discover -s tests -t .
+      - name: 취약점 정보 수집
+        run: python -m vulnscan update
+        env:
+          PYTHONIOENCODING: utf-8
+      - name: 패키지와 사이트 만들기
+        run: python -m vulnscan site --url "${{ vars.SITE_URL }}"
+        env:
+          PYTHONIOENCODING: utf-8
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,8 @@
+data/
+dist/
+site/
+build/
+reports/
+__pycache__/
+.claude/
+update.log

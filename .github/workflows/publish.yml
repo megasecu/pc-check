@@ -23,15 +23,30 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: data/vuln.db
           key: vulndb-${{ github.run_id }}
           restore-keys: vulndb-
       - run: python -m unittest discover -s tests -t .
-      - name: 취약점 정보 수집
-        # 일부 출처가 실패해도 계속한다. 배포해도 되는지는 다음 단계(site)가 판단한다.
-        run: python -m vulnscan update; exit 0
+      # 나눠 받는다. 일부가 실패해도 계속하고, 배포해도 되는지는 site 단계가 판단한다.
+      - name: NVD 2002-2010
+        run: python -m vulnscan update --only nvd --years 2002-2010; exit 0
+      - name: NVD 2011-2018
+        run: python -m vulnscan update --only nvd --years 2011-2018; exit 0
+      - name: NVD 2019-2022
+        run: python -m vulnscan update --only nvd --years 2019-2022; exit 0
+      - name: NVD 2023-올해
+        run: python -m vulnscan update --only nvd --years 2023-; exit 0
+      - name: CISA KEV, 국내외 권고
+        run: python -m vulnscan update --only other; exit 0
+      - name: 받은 자료 저장
+        # 뒤 단계가 실패하거나 시간이 넘어도 받은 만큼 남겨, 다음 실행에서 이어받는다
+        if: always() && hashFiles('data/vuln.db') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: data/vuln.db
+          key: vulndb-${{ github.run_id }}-${{ github.run_attempt }}
       - name: 패키지와 사이트 만들기
         run: python -m vulnscan site
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5

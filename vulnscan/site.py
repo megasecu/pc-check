@@ -201,15 +201,24 @@ def export(slim_path, site=None):
     return site
 
 
+def missing_years(con):
+    """아직 받지 못했거나 마지막 시도에서 실패한 NVD 자료."""
+    done = set((db.get_meta(con, "nvd_years", "") or "").split(","))
+    missing = [str(y) for y in range(2002, dt.date.today().year + 1) if str(y) not in done]
+    return missing + [x for x in (db.get_meta(con, "nvd_failed_years", "") or "").split(",") if x]
+
+
 def publishable(slim_path):
     """수집이 덜 된 DB를 배포하면 '안전함'으로 잘못 알리게 되므로 막는다. 문제가 있으면 이유를 돌려준다."""
     con = db.connect(slim_path)
-    stats, failed = db.stats(con), db.get_meta(con, "failed_sources", "")
+    stats, failed, missing = db.stats(con), db.get_meta(con, "failed_sources", ""), missing_years(con)
     con.close()
     if "NVD" in failed or "CISA KEV" in failed:
         return f"필수 정보를 가져오지 못했습니다: {failed}"
     if stats["cve"] < MIN_CVE or stats["kev"] < MIN_KEV:
         return f"CVE {stats['cve']:,}건, 실제 악용 {stats['kev']:,}건으로 너무 적습니다."
+    if missing:
+        return f"NVD 자료가 다 모이지 않았습니다: {', '.join(missing)}"
     return ""
 
 

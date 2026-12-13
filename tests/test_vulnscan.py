@@ -290,6 +290,27 @@ class VulnerabilityBoard(Pipeline):
         self.assertFalse(self.scan("마바 편집기", "3.0")["programs"][0]["findings"])
 
 
+class SplitDownload(unittest.TestCase):
+    setUp, tearDown = Pipeline.setUp, getattr(Pipeline, "tearDown", unittest.TestCase.tearDown)
+
+    def test_a_failed_year_keeps_the_others_and_blocks_publishing(self):
+        def feed(con, name, log=print):
+            if name == 2004:
+                raise OSError("끊김")
+        with mock.patch.object(collect, "update_feed", feed):
+            self.assertEqual(collect.update_all(self.con, [2002, 2003, 2004], only="nvd", log=lambda _: None), ["NVD"])
+        self.assertEqual(db.get_meta(self.con, "nvd_years").split(",")[:2], ["2002", "2003"])
+        self.assertIn("2004", site.missing_years(self.con))
+        with mock.patch.object(collect, "update_feed", lambda con, name, log=print: None):
+            collect.update_all(self.con, only="nvd", log=lambda _: None)  # 다시 실행하면 채워진다
+        self.assertEqual(site.missing_years(self.con), [])
+
+    def test_open_ended_years(self):
+        from vulnscan.__main__ import parse_years
+        self.assertEqual(parse_years("2002-2004"), [2002, 2003, 2004])
+        self.assertEqual(parse_years("2025-")[0], 2025)
+
+
 class KoreanSearch(unittest.TestCase):
     def test_types_are_named_in_korean(self):
         self.assertEqual(site.kinds("Use after free allows a remote attacker to execute arbitrary code"), ["원격 코드 실행", "메모리 오류"])

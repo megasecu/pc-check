@@ -61,6 +61,7 @@ def _link(url, text, cls=""):
 
 def _page(title, body):
     return (f"<!doctype html><html lang='ko'><head><meta charset='utf-8'>"
+            f"<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">"
             f"<meta name='viewport' content='width=device-width,initial-scale=1'><title>{escape(title)}</title>"
             f"<style>{CSS}</style></head><body><main>{body}</main></body></html>")
 
@@ -151,7 +152,7 @@ def build_detail(result, host, dashboard_name):
 
 def _safe_cell(v):
     s = str(v)
-    return "'" + s if s.startswith(("=", "+", "-", "@")) else s  # CSV 수식 삽입 방지
+    return "'" + s if s.startswith(("=", "+", "-", "@", "\t", "\r")) else s  # CSV 수식 삽입 방지
 
 
 def warnings_for(con, stats):

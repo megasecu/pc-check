@@ -1,6 +1,7 @@
 import io
 import json
 import tempfile
+import sqlite3
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -152,6 +153,20 @@ class StaticSite(Pipeline):
             with self.assertRaises(ValueError):
                 updater.update("https://example.test")
             self.assertEqual(target.read_bytes(), good)
+
+    def test_incomplete_db_is_not_published(self):
+        self.publish()
+        self.assertIn("너무 적", site.publishable(Path(self.tmp.name) / "slim" / "vuln.db"))
+
+    def test_update_rejects_db_with_triggers(self):
+        self.publish()
+        slim = Path(self.tmp.name) / "slim" / "vuln.db"
+        con = sqlite3.connect(slim)
+        con.execute("CREATE TRIGGER t AFTER INSERT ON meta BEGIN DELETE FROM cve; END")
+        con.commit()
+        con.close()
+        with self.assertRaises(ValueError):
+            updater._check(slim)
 
     def test_update_requires_https(self):
         with self.assertRaises(ValueError):

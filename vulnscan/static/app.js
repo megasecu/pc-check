@@ -297,7 +297,7 @@ async function render() {
   const hash = location.hash.slice(1);
   if (hash === 'view') return view.focus();
   for (const d of document.querySelectorAll('dialog')) d.close();
-  const name = routes[hash] ? hash : 'check';
+  const name = Object.hasOwn(routes, hash) ? hash : 'check';
   for (const a of document.querySelectorAll('nav a')) {
     if (a.hash === '#' + name) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');

@@ -13,19 +13,21 @@ import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 
-from . import db
+from . import db, updater
 
 UA = "vuln-checker/0.1"
 NVD = "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-{}"
 KEV = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 BOHO = "https://www.boho.or.kr/kr/bbs/{}.do?menuNo=205020&bbsId=B0000133"
+MAX_TEXT = 100 * 1024 * 1024  # 권고·목록 응답 크기 상한
 CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}")
 
 
 def _open(url, tries=3):
     for i in range(tries):
         try:
-            return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"}), timeout=120)
+            opener = urllib.request.build_opener(updater.SafeRedirects)
+            return opener.open(urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"}), timeout=120)
         except OSError:
             if i == tries - 1:
                 raise
@@ -34,7 +36,7 @@ def _open(url, tries=3):
 
 def _text(url):
     with _open(url) as r:
-        return r.read().decode("utf-8", "replace")
+        return r.read(MAX_TEXT).decode("utf-8", "replace")
 
 
 # ---------------------------------------------------------------- NVD
@@ -362,7 +364,7 @@ def update_intl(con, log=print):
     for source, url in INTL_FEEDS:
         try:
             with _open(url) as r:
-                items = parse_feed(r.read())
+                items = parse_feed(r.read(MAX_TEXT))
             with con:
                 con.executemany("INSERT OR REPLACE INTO intl VALUES (?,?,?,?,?)",
                                 [(source, link, title, date, cves) for link, title, date, cves in items])

@@ -15,6 +15,7 @@ from . import db, match, package
 
 SITE = db.ROOT / "site"
 STATIC = Path(__file__).parent / "static"
+MIN_CVE, MIN_KEV = 10_000, 1_000  # 정상 수집이면 이보다 훨씬 많다
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
 
 # 빠른 확인에서 고를 수 있는 프로그램: (화면 이름, match.ALIASES 가 알아보는 설치 이름)
@@ -150,12 +151,27 @@ def export(slim_path, site=None):
     return site
 
 
+def publishable(slim_path):
+    """수집이 덜 된 DB를 배포하면 '안전함'으로 잘못 알리게 되므로 막는다. 문제가 있으면 이유를 돌려준다."""
+    con = db.connect(slim_path)
+    stats, failed = db.stats(con), db.get_meta(con, "failed_sources", "")
+    con.close()
+    if "NVD" in failed or "CISA KEV" in failed:
+        return f"필수 정보를 가져오지 못했습니다: {failed}"
+    if stats["cve"] < MIN_CVE or stats["kev"] < MIN_KEV:
+        return f"CVE {stats['cve']:,}건, 실제 악용 {stats['kev']:,}건으로 너무 적습니다."
+    return ""
+
+
 def build(url=""):
     """패키지와 사이트를 함께 만든다. url 은 사이트를 올릴 https 주소(exe 가 DB를 받아 갈 곳)."""
     if code := package.build(url):
         return code
     staging = package.DIST / "site-db" / "vuln.db"
     package.slim_db(db.DEFAULT_DB, staging)
+    if problem := publishable(staging):
+        print("배포하지 않습니다. " + problem)
+        return 1
     export(staging)
     shutil.rmtree(staging.parent)
     files = [p for p in SITE.rglob("*") if p.is_file()]
